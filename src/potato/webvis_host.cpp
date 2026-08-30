@@ -101,7 +101,7 @@ namespace
 		const int bitmap_width = std::clamp(static_cast<int>(width + 0.5), 1, 2048);
 		const int bitmap_height = std::clamp(static_cast<int>(height + 0.5), 1, 2048);
 		auto surface = std::make_shared<core::surface>();
-		surface->alloc(bitmap_width, bitmap_height, core::texture_format::ARGB);
+		surface->alloc(bitmap_width, bitmap_height, core::pixel_format::bgra8);
 		for (int y = 0; y < bitmap_height; ++y)
 		{
 			auto* pixels = reinterpret_cast<uint32_t*>(surface->pixels_line(y));
@@ -161,11 +161,12 @@ namespace
 		else
 		{
 			auto surface = platform::load_image_file(path);
-			if (!surface) surface = create_svg_placeholder(file_contents(path));
+			const bool stand_in = !surface;
+			if (stand_in) surface = create_svg_placeholder(file_contents(path));
 
 			if (surface)
 			{
-				result.image = std::make_shared<potato_image>(std::move(surface));
+				result.image = std::make_shared<potato_image>(std::move(surface), stand_in);
 				result.ok = true;
 			}
 		}
@@ -174,11 +175,82 @@ namespace
 	}
 }
 
+webvis::resource_result read_data_url(const webvis::resource_kind kind, const std::string& url)
+{
+	webvis::resource_result result;
+	auto response = platform::fetch(url);
+	if (response.status_code != 200) return result;
+
+	if (kind == webvis::resource_kind::stylesheet)
+	{
+		result.text = std::move(response.body);
+		result.ok = !result.text.empty();
+		return result;
+	}
+
+	const auto* const bytes = reinterpret_cast<const uint8_t*>(response.body.data());
+	auto surface = platform::load_image_memory({bytes, response.body.size()});
+	const bool stand_in = !surface;
+	if (stand_in) surface = create_svg_placeholder(response.body);
+
+	if (surface)
+	{
+		result.image = std::make_shared<potato_image>(std::move(surface), stand_in);
+		result.ok = true;
+	}
+
+	return result;
+}
+
 // ── potato_device_context ────────────────────────────────────────────────────
+
+namespace
+{
+	// The fonts made for the page, so each can be made again larger for a zoomed page; and those made so, by their
+	// font and the zoom in hundredths. Font faces are the process's, and pages are drawn on the UI thread alone.
+	struct made_font
+	{
+		std::string families;
+		render::font_desc desc;
+	};
+	std::unordered_map<render::font_face, made_font>& made_fonts()
+	{
+		static std::unordered_map<render::font_face, made_font> fonts;
+		return fonts;
+	}
+	std::map<std::pair<render::font_face, int>, render::font_face>& zoomed_fonts()
+	{
+		static std::map<std::pair<render::font_face, int>, render::font_face> fonts;
+		return fonts;
+	}
+
+	render::font_face zoomed_face(const render::font_face face, const double zoom)
+	{
+		const auto hundredths = static_cast<int>(std::lround(zoom * 100.0));
+		if (hundredths == 100) return face;
+		const auto made = made_fonts().find(face);
+		if (made == made_fonts().end()) return face;
+
+		auto& zoomed = zoomed_fonts()[{face, hundredths}];
+		if (zoomed == render::font_face{})
+		{
+			auto desc = made->second.desc;
+			desc.size = std::max(1, static_cast<int>(std::lround(desc.size * zoom)));
+			zoomed = render::make_font(made->second.families, desc);
+		}
+		return zoomed;
+	}
+}
+
+int potato_device_context::scaled(const int v) const
+{
+	return static_cast<int>(std::lround(v * _zoom));
+}
 
 core::recti potato_device_context::to_rect(const webvis::position& p) const
 {
-	return {p.x + _origin.x, p.y + _origin.y, p.right() + _origin.x, p.bottom() + _origin.y};
+	return {scaled(p.x) + _origin.x, scaled(p.y) + _origin.y, scaled(p.right()) + _origin.x,
+	        scaled(p.bottom()) + _origin.y};
 }
 
 core::color potato_device_context::to_color(const webvis::web_color& c) const
@@ -194,9 +266,9 @@ void potato_device_context::fill_rect(const webvis::position& pos, const webvis:
 void potato_device_context::draw_text(const int x, const int y, const std::string_view text,
                                       const webvis::font_handle font, const webvis::web_color& color)
 {
-	const auto face = static_cast<render::font_face>(font);
+	const auto face = zoomed_face(static_cast<render::font_face>(font), _zoom);
 	const auto extent = _dc.measure_text(text, face, render::text_style::single_line, 1000000, 1000);
-	const auto top = core::pointi{x + _origin.x, y + _origin.y};
+	const auto top = core::pointi{scaled(x) + _origin.x, scaled(y) + _origin.y};
 	const core::recti bounds(top.x, top.y, top.x + std::max(1, extent.cx), top.y + std::max(1, extent.cy));
 	_dc.draw_text(text, bounds, face, render::text_style::single_line, to_color(color), {});
 }
@@ -211,7 +283,7 @@ void potato_device_context::draw_image(const webvis::image_ptr& img, const webvi
 void potato_device_context::draw_ellipse(const webvis::position& pos, const webvis::web_color& color,
                                          const int line_width)
 {
-	_dc.draw_ellipse(to_rect(pos), to_color(color), line_width);
+	_dc.draw_ellipse(to_rect(pos), to_color(color), scaled(line_width));
 }
 
 void potato_device_context::fill_ellipse(const webvis::position& pos, const webvis::web_color& color)
@@ -235,28 +307,72 @@ void potato_device_context::pop_clip()
 
 // ── fonts ────────────────────────────────────────────────────────────────────
 
-std::string windows_face(const std::string_view css_family)
+std::string platform_font_families(const std::string_view css_families)
 {
-	static constexpr std::pair<std::string_view, std::string_view> generics[] = {
+	// Names a browser takes for one another where either is missing, as Blink does: Courier is a bitmap face on
+	// Windows, which DirectWrite does not list, and Helvetica and Times are no Windows faces at all.
+	static constexpr std::pair<std::string_view, std::string_view> alternates[] = {
 		// clang-format off
-		{"monospace", "Consolas"}, {"ui-monospace", "Consolas"},
-		{"sans-serif", "Arial"}, {"ui-sans-serif", "Segoe UI"}, {"system-ui", "Segoe UI"},
-		{"serif", "Times New Roman"}, {"ui-serif", "Times New Roman"},
-		{"cursive", "Comic Sans MS"}, {"fantasy", "Impact"},
+		{"arial", "Helvetica"}, {"helvetica", "Arial"}, {"courier", "Courier New"}, {"courier new", "Courier"},
+		{"times", "Times New Roman"}, {"times new roman", "Times"},
 		// clang-format on
 	};
+	// The generic families CSS has and the platform's text engine does not, as the ones it has.
+	static constexpr std::pair<std::string_view, std::string_view> css_generics[] = {
+		{"ui-serif", "serif"},
+		{"ui-sans-serif", "sans-serif"},
+		{"ui-monospace", "monospace"},
+		{"ui-rounded", "sans-serif"},
+	};
+	static constexpr std::string_view generics[] = {"serif",   "sans-serif", "monospace", "cursive",
+	                                                "fantasy", "system-ui",  "emoji",     "math"};
 
-	auto name = css_family;
-	while (!name.empty() && std::isspace(static_cast<unsigned char>(name.front()))) name.remove_prefix(1);
-	while (!name.empty() && std::isspace(static_cast<unsigned char>(name.back()))) name.remove_suffix(1);
-
-	for (const auto& [generic, face] : generics)
+	const auto is = [](const std::string_view a, const std::string_view b)
 	{
-		if (name.size() == generic.size() && webvis::nicmp(name.data(), generic.data(), name.size()) == 0)
-			return std::string(face);
+		return a.size() == b.size() && webvis::nicmp(a.data(), b.data(), a.size()) == 0;
+	};
+
+	std::string result;
+	bool has_generic = false;
+	const auto add = [&](const std::string_view family)
+	{
+		if (!result.empty()) result += ',';
+		result += family;
+		has_generic = has_generic || std::ranges::any_of(generics, [&](const auto g) { return is(family, g); });
+	};
+
+	size_t start = 0;
+	while (start <= css_families.size())
+	{
+		const auto comma = css_families.find(',', start);
+		auto family = css_families.substr(start,
+		                                  comma == std::string_view::npos ? std::string_view::npos : comma - start);
+		while (!family.empty() && std::isspace(static_cast<unsigned char>(family.front()))) family.remove_prefix(1);
+		while (!family.empty() && std::isspace(static_cast<unsigned char>(family.back()))) family.remove_suffix(1);
+
+		if (!family.empty())
+		{
+			const auto css_generic = std::ranges::find_if(css_generics,
+			                                              [&](const auto& g) { return is(family, g.first); });
+			if (css_generic != std::end(css_generics))
+			{
+				add(css_generic->second);
+			}
+			else
+			{
+				add(family);
+				for (const auto& [name, alternate] : alternates)
+					if (is(family, name)) add(alternate);
+			}
+		}
+
+		if (comma == std::string_view::npos) break;
+		start = comma + 1;
 	}
 
-	return std::string(css_family);
+	// A page's default font is serif, as a browser's is, for a list that names nothing the system has.
+	if (!has_generic) add("serif");
+	return result;
 }
 
 // ── scratch_file ─────────────────────────────────────────────────────────────
@@ -482,7 +598,7 @@ public:
 
 potato_host::potato_host() : _http(std::make_unique<http_client>()), _measure_surface(std::make_shared<core::surface>())
 {
-	_measure_surface->alloc(1, 1, core::texture_format::ARGB);
+	_measure_surface->alloc(1, 1, core::pixel_format::bgra8);
 	_measure_context = render::create_surface_context(_measure_surface);
 }
 
@@ -507,14 +623,16 @@ render::measure_context* potato_host::metrics_context() const
 webvis::font_handle potato_host::create_font(const webvis::font_desc& desc, webvis::font_metrics* metrics)
 {
 	render::font_desc def;
-	def.family = windows_face(desc.face);
 	def.size = std::max(1, desc.size);
 	def.weight = desc.weight;
 	def.italic = desc.italic;
 	def.underline = desc.underline;
 	def.strikeout = desc.strikeout;
 
-	const auto face = render::make_font(def);
+	// The first family in the page's list that the system has, as libdesktop resolves it.
+	const auto families = platform_font_families(desc.face);
+	const auto face = render::make_font(families, def);
+	made_fonts().try_emplace(face, made_font{families, def});
 	if (metrics)
 	{
 		auto* mc = metrics_context();
@@ -542,23 +660,19 @@ int potato_host::text_width(const webvis::font_handle font, const std::string_vi
 	if (!font) return 0;
 	auto* mc = metrics_context();
 	if (!mc) return 0;
+
+	// A long browse would otherwise keep every word it met.
+	constexpr size_t max_cached_words = 200000;
+	if (_word_widths.size() > max_cached_words) _word_widths.clear();
+	measured_word key{mc, font, std::string(text)};
+	if (const auto it = _word_widths.find(key); it != _word_widths.end()) return it->second;
+
 	const auto face = static_cast<render::font_face>(font);
-
-	// DirectWrite drops trailing whitespace from a measured run. A non-space
-	// terminator keeps those spaces in the run; subtracting its own advance
-	// gives the width GDI measured, which libwebvis lays words out by. Two rounded
-	// DirectWrite runs otherwise add one pixel.
-	if (!text.empty() && std::isspace(static_cast<unsigned char>(text.back())))
-	{
-		std::string measured(text);
-		measured.push_back('x');
-		const auto with_terminator = mc->measure_text(measured, face, render::text_style::single_line, 1000000, 1000)
-		                                 .cx;
-		const auto terminator = mc->measure_text("x", face, render::text_style::single_line, 1000000, 1000).cx;
-		return std::max(0, with_terminator - terminator - 1);
-	}
-
-	return mc->measure_text(text, face, render::text_style::single_line, 1000000, 1000).cx;
+	// The text engine measures the whitespace that ends a run, on every backend: a space box - a no-break space or
+	// another Unicode space as well as an ASCII one - is as wide as the space, rounded up as a word is.
+	const auto width = mc->measure_text(text, face, render::text_style::single_line, 1000000, 1000).cx;
+	_word_widths.emplace(std::move(key), width);
+	return width;
 }
 
 void potato_host::load_resource(const webvis::resource_kind kind, const std::string& url,
@@ -570,6 +684,14 @@ void potato_host::load_resource(const webvis::resource_kind kind, const std::str
 	if (const auto path = local_resource_path(url); !path.is_empty())
 	{
 		webvis::dispatch_to_ui([kind, path, done = std::move(done)] { done(decode_resource(kind, path)); });
+		return;
+	}
+
+	// A data: URL carries its resource, which the platform's client reads in place: no network, so it loads
+	// offline as well.
+	if (url.size() >= 5 && webvis::nicmp(url.c_str(), "data:", 5) == 0)
+	{
+		webvis::dispatch_to_ui([kind, url, done = std::move(done)] { done(read_data_url(kind, url)); });
 		return;
 	}
 

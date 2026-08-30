@@ -6,3 +6,4 @@
 /tools/generate_icon.py text eol=lf
 /tools/iconlib.py -text linguist-vendored
 /src/potato/res/potato.ico -text
+/src/potato/res/app-icon.bmp -text

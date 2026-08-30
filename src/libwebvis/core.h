@@ -31,6 +31,7 @@ namespace webvis
 
 	class document;
 	class element;
+	class layout_box;
 
 	// Screen metrics, read through the host. These are inline helpers because the
 	// CSS viewport units are resolved deep inside value parsing, far from any
@@ -90,6 +91,8 @@ namespace webvis
 		display_flex,
 		display_inline_flex,
 		display_inline_text,
+		// No box of its own: the children's boxes join the parent's. Never a box's display.
+		display_contents,
 	};
 
 #define flex_direction_strings "row;row-reverse;column;column-reverse"
@@ -406,8 +409,16 @@ namespace webvis
 		border_collapse_separate,
 	};
 
+#define caption_side_strings "top;bottom"
+
+	enum caption_side
+	{
+		caption_side_top,
+		caption_side_bottom,
+	};
+
 	// clang-format off
-#define pseudo_class_strings "only-child;only-of-type;first-child;first-of-type;last-child;last-of-type;nth-child;nth-of-type;nth-last-child;nth-last-of-type;not;root"
+#define pseudo_class_strings "only-child;only-of-type;first-child;first-of-type;last-child;last-of-type;nth-child;nth-of-type;nth-last-child;nth-last-of-type;not;root;is;where"
 	// clang-format on
 
 	enum pseudo_class
@@ -424,6 +435,8 @@ namespace webvis
 		pseudo_class_nth_last_of_type,
 		pseudo_class_not,
 		pseudo_class_root,
+		pseudo_class_is,
+		pseudo_class_where,
 	};
 
 #define content_property_string "none;normal;open-quote;close-quote;no-open-quote;no-close-quote"
@@ -443,7 +456,7 @@ namespace webvis
 		position pos;
 		element_float float_side = float_none;
 		element_clear clear_floats = clear_none;
-		element* el = nullptr;
+		layout_box* el = nullptr;
 	};
 
 	struct int_int_cache
@@ -514,55 +527,45 @@ namespace webvis
 		media_orientation_landscape,
 	};
 
+	// The media features a query can test, without their min- and max- prefixes, which become comparisons. The
+	// discrete ones after monochrome answer what a desktop browser without scripting answers.
 	// clang-format off
-#define media_feature_strings "none;width;min-width;max-width;height;min-height;max-height;device-width;min-device-width;max-device-width;device-height;min-device-height;max-device-height;orientation;aspect-ratio;min-aspect-ratio;max-aspect-ratio;device-aspect-ratio;min-device-aspect-ratio;max-device-aspect-ratio;color;min-color;max-color;color-index;min-color-index;max-color-index;monochrome;min-monochrome;max-monochrome;resolution;min-resolution;max-resolution"
+#define media_feature_strings "width;height;device-width;device-height;aspect-ratio;device-aspect-ratio;orientation;resolution;color;color-index;monochrome;grid;hover;any-hover;pointer;any-pointer;prefers-color-scheme;prefers-reduced-motion;prefers-reduced-transparency;prefers-reduced-data;prefers-contrast;forced-colors;inverted-colors;scripting;update;display-mode;overflow-block;overflow-inline;color-gamut;dynamic-range;video-dynamic-range"
 	// clang-format on
 
 	enum media_feature
 	{
-		media_feature_none,
-
 		media_feature_width,
-		media_feature_min_width,
-		media_feature_max_width,
-
 		media_feature_height,
-		media_feature_min_height,
-		media_feature_max_height,
-
 		media_feature_device_width,
-		media_feature_min_device_width,
-		media_feature_max_device_width,
-
 		media_feature_device_height,
-		media_feature_min_device_height,
-		media_feature_max_device_height,
-
-		media_feature_orientation,
-
 		media_feature_aspect_ratio,
-		media_feature_min_aspect_ratio,
-		media_feature_max_aspect_ratio,
-
 		media_feature_device_aspect_ratio,
-		media_feature_min_device_aspect_ratio,
-		media_feature_max_device_aspect_ratio,
-
-		media_feature_color,
-		media_feature_min_color,
-		media_feature_max_color,
-
-		media_feature_color_index,
-		media_feature_min_color_index,
-		media_feature_max_color_index,
-
-		media_feature_monochrome,
-		media_feature_min_monochrome,
-		media_feature_max_monochrome,
-
+		media_feature_orientation,
 		media_feature_resolution,
-		media_feature_min_resolution,
-		media_feature_max_resolution,
+		media_feature_color,
+		media_feature_color_index,
+		media_feature_monochrome,
+		media_feature_grid,
+		media_feature_hover,
+		media_feature_any_hover,
+		media_feature_pointer,
+		media_feature_any_pointer,
+		media_feature_prefers_color_scheme,
+		media_feature_prefers_reduced_motion,
+		media_feature_prefers_reduced_transparency,
+		media_feature_prefers_reduced_data,
+		media_feature_prefers_contrast,
+		media_feature_forced_colors,
+		media_feature_inverted_colors,
+		media_feature_scripting,
+		media_feature_update,
+		media_feature_display_mode,
+		media_feature_overflow_block,
+		media_feature_overflow_inline,
+		media_feature_color_gamut,
+		media_feature_dynamic_range,
+		media_feature_video_dynamic_range,
 	};
 
 #define box_sizing_strings "content-box;border-box"
@@ -592,22 +595,21 @@ namespace webvis
 
 	struct media_features
 	{
-		media_type type;
-		int width;
-		// (pixels) For continuous media, this is the width of the viewport including the size of a rendered scroll bar (if any). For paged media, this is the width of the page box.
-		int height;
-		// (pixels) The height of the targeted display area of the output device. For continuous media, this is the height of the viewport including the size of a rendered scroll bar (if any). For paged media, this is the height of the page box.
-		int device_width;
-		// (pixels) The width of the rendering surface of the output device. For continuous media, this is the width of the screen. For paged media, this is the width of the page sheet size.
-		int device_height;
-		// (pixels) The height of the rendering surface of the output device. For continuous media, this is the height of the screen. For paged media, this is the height of the page sheet size.
-		int color;
-		// The number of bits per color component of the output device. If the device is not a color device, the value is zero.
-		int color_index;
-		// The number of entries in the color lookup table of the output device. If the device does not use a color lookup table, the value is zero.
-		int monochrome;
-		// The number of bits per pixel in a monochrome frame buffer. If the device is not a monochrome device, the output device value will be 0.
-		int resolution; // The resolution of the output device (in DPI)
+		media_type type = media_type_screen;
+		// The viewport the document is laid out in, in CSS pixels.
+		int width = 0;
+		int height = 0;
+		// The screen's.
+		int device_width = 0;
+		int device_height = 0;
+		// Bits per colour component; entries in a colour lookup table; bits per pixel of a monochrome device.
+		int color = 8;
+		int color_index = 0;
+		int monochrome = 0;
+		// Dots per CSS inch: 96 where a CSS pixel is a device pixel.
+		int resolution = 96;
+
+		bool operator==(const media_features&) const = default;
 	};
 
 	enum render_type
@@ -1043,6 +1045,7 @@ namespace webvis
 		case text_transform_lowercase:
 			for (auto& ch : text) ch = static_cast<char>(tolower(ch));
 			break;
+		case text_transform_none: break;
 		}
 	}
 
@@ -1191,15 +1194,45 @@ namespace webvis
 		bool m_is_calc = false;
 		float m_calc_percent = 0;
 		float m_calc_fixed = 0;
+		// The font- and viewport-relative terms of a calc(). Parsing folds em and rem into the fixed part at 16px;
+		// resolve_calc corrects them for the element's font and adds the viewport terms.
+		float m_calc_em = 0;
+		float m_calc_rem = 0;
+		float m_calc_vw = 0;
+		float m_calc_vh = 0;
 
 	public:
 		css_length() = default;
 		css_length(const css_length&) = default;
 		css_length& operator=(const css_length&) = default;
 
+		// The same keyword, the same value in the same units, or the same calc().
+		bool operator==(const css_length& other) const
+		{
+			if (m_is_predefined != other.m_is_predefined || m_is_calc != other.m_is_calc) return false;
+			if (m_is_calc)
+			{
+				return m_calc_percent == other.m_calc_percent && m_calc_fixed == other.m_calc_fixed &&
+				       m_calc_em == other.m_calc_em && m_calc_rem == other.m_calc_rem && m_calc_vw == other.m_calc_vw &&
+				       m_calc_vh == other.m_calc_vh;
+			}
+			if (m_is_predefined) return m_predef == other.m_predef;
+			return m_value == other.m_value && m_units == other.m_units;
+		}
+
 		bool is_predefined() const { return m_is_predefined && !m_is_calc; }
 
 		bool is_calc() const { return m_is_calc; }
+
+		// Folds a calc()'s relative terms into its fixed part, once the font and the viewport are known.
+		void resolve_calc(const float font_size, const float root_font_size, const float viewport_width,
+		                  const float viewport_height)
+		{
+			if (!m_is_calc) return;
+			m_calc_fixed += m_calc_em * (font_size - 16.0f) + m_calc_rem * (root_font_size - 16.0f) +
+			                m_calc_vw * viewport_width / 100.0f + m_calc_vh * viewport_height / 100.0f;
+			m_calc_em = m_calc_rem = m_calc_vw = m_calc_vh = 0;
+		}
 
 		void predef(const int val)
 		{
@@ -1236,6 +1269,12 @@ namespace webvis
 
 		css_units units() const { return m_units; }
 
+		// A percentage, or a calc() with a percentage in it: its value depends on the size of the container.
+		bool has_percent() const
+		{
+			return m_is_calc ? m_calc_percent != 0 : !m_is_predefined && m_units == css_units_percentage;
+		}
+
 		int calc_percent(const int width) const
 		{
 			if (m_is_calc)
@@ -1259,12 +1298,14 @@ namespace webvis
 			{
 			case css_units_em: return value * 16.0f;
 			case css_units_rem: return value * 16.0f;
+			case css_units_ex: return value * 8.0f;
 			case css_units_pt: return value * 96.0f / 72.0f;
+			case css_units_pc: return value * 16.0f;
 			case css_units_in: return value * 96.0f;
 			case css_units_cm: return value * 96.0f / 2.54f;
 			case css_units_mm: return value * 96.0f / 25.4f;
-			case css_units_vw: return value * viewport_size().width / 100.0f;
-			case css_units_vh: return value * viewport_size().height / 100.0f;
+			case css_units_vw:
+			case css_units_vh: return 0;
 			default: return value;
 			}
 		}
@@ -1339,197 +1380,9 @@ namespace webvis
 			}
 		}
 
-		void parse_calc(const std::string& str)
-		{
-			m_is_calc = true;
-			m_is_predefined = true;
-			m_calc_percent = 0;
-			m_calc_fixed = 0;
-
-			// Find the expression inside calc(...)
-			const auto open = str.find('(');
-
-			if (open == std::string::npos) return;
-
-			const auto close = find_close_bracket(str, open);
-
-			if (close == std::string::npos) return;
-
-			std::string expr = str.substr(open + 1, close - open - 1);
-			trim(expr);
-
-			if (expr.empty()) return;
-
-			float sign = 1.0f;
-			float pending_val = 0.0f;
-			css_units pending_units = css_units_none;
-			bool has_pending = false;
-			enum
-			{
-				op_none,
-				op_multiply,
-				op_divide
-			} pending_op = op_none;
-
-			auto flush_pending = [&]()
-			{
-				if (has_pending)
-				{
-					if (pending_units == css_units_percentage)
-					{
-						m_calc_percent += sign * pending_val;
-					}
-					else
-					{
-						m_calc_fixed += sign * resolve_term_to_px(pending_val, pending_units);
-					}
-					has_pending = false;
-					pending_val = 0.0f;
-					pending_units = css_units_none;
-				}
-			};
-
-			std::string::size_type pos = 0;
-
-			while (pos < expr.size())
-			{
-				// Skip whitespace
-				while (pos < expr.size() && isspace(expr[pos])) pos++;
-
-				if (pos >= expr.size()) break;
-
-				// Handle nested calc or parenthesized sub-expression
-				if (expr[pos] == '(')
-				{
-					const auto sub_close = find_close_bracket(expr, pos);
-
-					if (sub_close == std::string::npos) break;
-
-					pos = sub_close + 1;
-					continue;
-				}
-
-				if (pos > 0 && isspace(expr[pos - 1]))
-				{
-					if (expr[pos] == '*')
-					{
-						pending_op = op_multiply;
-						pos++;
-						continue;
-					}
-					if (expr[pos] == '/')
-					{
-						pending_op = op_divide;
-						pos++;
-						continue;
-					}
-					if (expr[pos] == '+' || expr[pos] == '-')
-					{
-						flush_pending();
-						sign = (expr[pos] == '-') ? -1.0f : 1.0f;
-						pos++;
-						continue;
-					}
-				}
-
-				// Parse a term: number followed by optional unit
-				std::string num_str;
-				std::string unit_str;
-
-				// Handle leading sign
-				if (expr[pos] == '+' || expr[pos] == '-')
-				{
-					if (expr[pos] == '-') sign = -sign;
-					pos++;
-
-					while (pos < expr.size() && isspace(expr[pos])) pos++;
-				}
-
-				// Parse digits
-				while (pos < expr.size() && (isdigit(expr[pos]) || expr[pos] == '.'))
-				{
-					num_str += expr[pos];
-					pos++;
-				}
-
-				if (num_str.empty())
-				{
-					pos++;
-					continue;
-				}
-
-				// Parse unit
-				while (pos < expr.size() && (isalpha(expr[pos]) || expr[pos] == '%'))
-				{
-					unit_str += expr[pos];
-					pos++;
-				}
-
-				char* end_ptr = nullptr;
-				const float term_val = strtof(num_str.c_str(), &end_ptr);
-
-				if (end_ptr == num_str.c_str())
-				{
-					sign = 1.0f;
-					pending_op = op_none;
-					continue;
-				}
-
-				css_units term_units = css_units_none;
-
-				if (!unit_str.empty())
-				{
-					if (unit_str == "%")
-					{
-						term_units = css_units_percentage;
-					}
-					else
-					{
-						term_units = static_cast<css_units>(value_index(unit_str, css_units_strings, css_units_none));
-					}
-				}
-
-				if (pending_op == op_multiply)
-				{
-					// Multiply: one operand must be unitless
-					if (has_pending && term_units == css_units_none)
-					{
-						pending_val *= term_val;
-					}
-					else if (has_pending && pending_units == css_units_none)
-					{
-						pending_val *= term_val;
-						pending_units = term_units;
-					}
-					else
-					{
-						flush_pending();
-						pending_val = term_val;
-						pending_units = term_units;
-						has_pending = true;
-					}
-					pending_op = op_none;
-				}
-				else if (pending_op == op_divide)
-				{
-					// Divide: right operand must be unitless
-					if (has_pending && term_units == css_units_none && term_val != 0.0f)
-					{
-						pending_val /= term_val;
-					}
-					pending_op = op_none;
-				}
-				else
-				{
-					flush_pending();
-					pending_val = term_val;
-					pending_units = term_units;
-					has_pending = true;
-				}
-			}
-
-			flush_pending();
-		}
+		// calc() with + - * / and nested parentheses. Each term is kept in its own unit until
+		// resolve_calc knows the font and the viewport; an expression it cannot read is zero.
+		void parse_calc(const std::string& str);
 	};
 
 	struct css_margins
@@ -1538,6 +1391,8 @@ namespace webvis
 		css_length right;
 		css_length top;
 		css_length bottom;
+
+		bool operator==(const css_margins&) const = default;
 	};
 
 	struct css_offsets
@@ -1546,6 +1401,8 @@ namespace webvis
 		css_length top;
 		css_length right;
 		css_length bottom;
+
+		bool operator==(const css_offsets&) const = default;
 	};
 
 	struct css_position
@@ -1617,12 +1474,19 @@ namespace webvis
 		static void EqualTrue(const bool actual, const char* message = "Test") { equal(true, actual, message); }
 	};
 
+	// Thrown by a test that cannot judge this host, so the reports say it was skipped rather than passed
+	struct test_skipped
+	{
+		std::string reason;
+	};
+
 	struct test_run_result
 	{
 		std::string html;
 		std::string text;
 		int passed = 0;
 		int failed = 0;
+		int skipped = 0;
 
 		bool success() const { return passed > 0 && failed == 0; }
 	};
@@ -1664,7 +1528,9 @@ namespace webvis
 				output << "<tr><td>" << test.first << "</td><td>";
 				auto test_started = now();
 				std::string failure;
+				std::string skip_reason;
 				bool succeeded = false;
+				bool skipped = false;
 
 				try
 				{
@@ -1673,6 +1539,13 @@ namespace webvis
 
 					output << "<td>";
 					output << " success in " << duration_in_microseconds(test_started) << " microseconds" << "<br>";
+				}
+				catch (const test_skipped& skip)
+				{
+					skipped = true;
+					skip_reason = skip.reason;
+					output << "<td>";
+					output << " skipped: " << skip.reason;
 				}
 				catch (const std::string& message)
 				{
@@ -1700,6 +1573,11 @@ namespace webvis
 					++result.passed;
 					text << "PASS  " << test.first << '\n';
 				}
+				else if (skipped)
+				{
+					++result.skipped;
+					text << "SKIP  " << test.first << ": " << skip_reason << '\n';
+				}
 				else
 				{
 					++result.failed;
@@ -1707,12 +1585,14 @@ namespace webvis
 				}
 			}
 
-			const auto count = result.passed + result.failed;
+			const auto count = result.passed + result.failed + result.skipped;
 			output << "</table>";
 			output << "<h1>" << "Completed " << count << " tests in " << duration_in_microseconds(started)
 				   << " microseconds" << "</h1>";
 			output << "</body></html>";
-			text << count << " tests, " << result.passed << " passed, " << result.failed << " failed\n";
+			text << count << " tests, " << result.passed << " passed, ";
+			if (result.skipped) text << result.skipped << " skipped, ";
+			text << result.failed << " failed\n";
 			result.html = output.str();
 			result.text = text.str();
 			return result;

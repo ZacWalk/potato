@@ -19,4 +19,5 @@ def draw(canvas: Canvas) -> None:
 
 
 if __name__ == "__main__":
-    raise SystemExit(generate(draw, ROOT / "src/potato/res/potato.ico"))
+    raise SystemExit(generate(draw, ROOT / "src/potato/res/potato.ico",
+                              {ROOT / "src/potato/res/app-icon.bmp": 128}))

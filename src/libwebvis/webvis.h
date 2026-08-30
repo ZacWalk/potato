@@ -163,6 +163,8 @@ namespace webvis
 
 	struct font_desc
 	{
+		// The CSS font-family list, most preferred first, families separated by commas and unquoted. The host
+		// draws with the first family it has, or the face of a generic family (serif, sans-serif, monospace ...).
 		std::string face;
 		int size = 0;
 		int weight = 400;
@@ -178,6 +180,10 @@ namespace webvis
 	{
 		virtual ~image() = default;
 		virtual webvis::size dimensions() const = 0;
+		// A frame of the picture's size, made in place of a picture the host cannot draw (an SVG): it sizes and
+		// marks the box an <img> makes, but is not painted as a CSS background, which would only hide what the
+		// picture decorates.
+		virtual bool stand_in() const { return false; }
 	};
 
 	using image_ptr = std::shared_ptr<image>;
@@ -290,6 +296,9 @@ namespace webvis
 		virtual void open(const std::string& url) = 0;
 
 		virtual void diagnostic(const std::string&) {}
+
+		// The document's title, from its <title>, each time the cascade reads it.
+		virtual void title_changed(const std::string&) {}
 
 		virtual void resource_started(const std::string&, const std::string&) {}
 

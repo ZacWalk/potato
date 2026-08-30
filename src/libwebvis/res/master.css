@@ -112,7 +112,7 @@ span {
     display: inline;
 }
 
-img {
+img, video {
     display: inline-block;
 }
 
@@ -376,6 +376,15 @@ legend {
 
 summary {
     display: block;
+}
+
+/* A closed disclosure shows its summary alone. */
+details:not([open]) > :not(summary) {
+    display: none;
+}
+
+dialog:not([open]) {
+    display: none;
 }
 
 template, [hidden] {

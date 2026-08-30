@@ -1,0 +1,22 @@
+cff-version: 1.2.0
+title: "Potato"
+message: "If you use this software, please cite it using the metadata from this file."
+type: software
+authors:
+  - given-names: "Zac"
+    family-names: "Walker"
+    alias: "ZacWalk"
+    website: "https://github.com/ZacWalk"
+repository-code: "https://github.com/ZacWalk/potato"
+abstract: >-
+  Potato is a web browser written from scratch in C++20 for Windows and Linux:
+  HTML and some CSS, no JavaScript. Its own engine, libwebvis, does the parsing,
+  styling, layout and painting. It was written to learn CSS by implementing it,
+  and is kept working well enough to display Wikipedia.
+keywords:
+  - "web browser"
+  - "HTML"
+  - "CSS"
+  - "layout engine"
+  - "C++20"
+license: MIT
