@@ -51,7 +51,7 @@ namespace
 
 	double svg_number(const std::string& value)
 	{
-		if (value.empty() || value.find('%') != std::string::npos) return 0;
+		if (value.empty() || value.contains('%')) return 0;
 		char* end = nullptr;
 		const double result = std::strtod(value.c_str(), &end);
 		return end != value.c_str() && result > 0 ? result : 0;

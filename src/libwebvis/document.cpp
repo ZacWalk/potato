@@ -5,6 +5,8 @@
 #include "pch.h"
 #include "document.h"
 
+#include <algorithm>
+
 namespace webvis
 {
 
@@ -2431,7 +2433,7 @@ namespace webvis
 
 		for (int i = static_cast<int>(m_parse_stack.size()) - 1; i >= 0 && !found; i--)
 		{
-			if (std::find(p.begin(), p.end(), m_parse_stack[i]->get_tag_name()) != p.end())
+			if (std::ranges::find(p, m_parse_stack[i]->get_tag_name()) != p.end())
 			{
 				found = true;
 				parent = i;
@@ -2496,7 +2498,7 @@ namespace webvis
 	{
 		clear();
 
-		std::lock_guard lock(m_fonts_mutex);
+		std::scoped_lock lock(m_fonts_mutex);
 		for (auto& [key, fi] : m_fonts)
 		{
 			if (fi.font)
@@ -2707,7 +2709,7 @@ namespace webvis
 		const auto key = std::format("{}:{}:{}:{}:{}", name, size, weight, style, decoration);
 
 		{
-			std::lock_guard lock(m_fonts_mutex);
+			std::scoped_lock lock(m_fonts_mutex);
 			const auto it = m_fonts.find(key);
 			if (it != m_fonts.end())
 			{
@@ -2796,7 +2798,7 @@ namespace webvis
 			fi.metrics.draw_spaces = true;
 
 			{
-				std::lock_guard lock(m_fonts_mutex);
+				std::scoped_lock lock(m_fonts_mutex);
 				// Another thread may have created the same font while the lock was
 				// released; keep the existing entry and drop the duplicate handle.
 				const auto it = m_fonts.find(key);
@@ -2838,7 +2840,7 @@ namespace webvis
 		const auto key = std::format("{}:{}:{}:{}:{}", name, size, weight, style, decoration);
 
 		{
-			std::lock_guard lock(m_fonts_mutex);
+			std::scoped_lock lock(m_fonts_mutex);
 			const auto el = m_fonts.find(key);
 			if (el != m_fonts.end())
 			{
@@ -3178,7 +3180,7 @@ namespace webvis
 					if (el->is_text_node())
 					{
 						auto t = text.substr(0, 40);
-						std::replace(t.begin(), t.end(), '\n', ' ');
+						std::ranges::replace(t, '\n', ' ');
 						label = std::format("\"{}\"", t);
 					}
 					else
@@ -3446,8 +3448,7 @@ namespace webvis
 				return true;
 			}
 
-			if (!link && el->tag() == "a" && !el->attr("href").empty() &&
-			    el->get_element()->get_text().find(text) != std::string::npos)
+			if (!link && el->tag() == "a" && !el->attr("href").empty() && el->get_element()->get_text().contains(text))
 				link = el;
 
 			for (size_t i = 0; i < el->get_children_count(); ++i)
@@ -3654,7 +3655,7 @@ namespace webvis
 	{
 		if (list)
 		{
-			if (std::find(m_media_lists.begin(), m_media_lists.end(), list) == m_media_lists.end())
+			if (std::ranges::find(m_media_lists, list) == m_media_lists.end())
 			{
 				m_media_lists.push_back(list);
 			}

@@ -148,7 +148,7 @@ namespace
 	{
 		const auto [document, fragment] = split_fragment(asked);
 		if (landed.empty() || landed == document) return asked;
-		if (fragment.empty() || landed.find('#') != std::string::npos) return landed;
+		if (fragment.empty() || landed.contains('#')) return landed;
 		return landed + "#" + fragment;
 	}
 
@@ -196,7 +196,8 @@ namespace
 		std::set<std::string> seen;
 		const auto add = [&](const std::string_view value)
 		{
-			if (result.size() < max_results && (text.empty() || find_ignoring_case(value, text) != std::string_view::npos) &&
+			if (result.size() < max_results &&
+			    (text.empty() || find_ignoring_case(value, text) != std::string_view::npos) &&
 			    seen.insert(std::string(value)).second)
 				result.emplace_back(value);
 		};
@@ -662,7 +663,10 @@ namespace
 		}
 
 		bool has_document() const { return _doc != nullptr; }
+		document* doc() const { return _doc.get(); }
 		int scroll_position() const { return _scroll_y; }
+		int content_height() const { return _content_height; }
+		int viewport_height() const { return _viewport_h; }
 		// The width the page was last laid out at, in CSS pixels.
 		int layout_width() const { return _last_layout_width; }
 
@@ -757,7 +761,7 @@ namespace
 			return _scroll_y != old;
 		}
 
-		bool key_down(const char32_t key, const platform::key_state keys)
+		bool key_down(const platform::key key, const platform::key_state keys)
 		{
 			// The page takes the focus when clicked, so it answers the usual
 			// scrolling keys.
@@ -765,13 +769,13 @@ namespace
 			const int page = std::max(40, _viewport_h - 40);
 			const bool shift = keys.shift;
 			// clang-format off
-			if (key == platform::keys::UP) { user_scroll_to(_scroll_y - k_line_step); return true; }
-			if (key == platform::keys::DOWN) { user_scroll_to(_scroll_y + k_line_step); return true; }
-			if (key == platform::keys::PRIOR) { user_scroll_to(_scroll_y - page); return true; }
-			if (key == platform::keys::NEXT) { user_scroll_to(_scroll_y + page); return true; }
-			if (key == platform::keys::SPACE) { user_scroll_to(_scroll_y + (shift ? -page : page)); return true; }
-			if (key == platform::keys::HOME) { user_scroll_to(0); return true; }
-			if (key == platform::keys::END) { user_scroll_to(_content_height); return true; }
+			if (key == platform::key::up) { user_scroll_to(_scroll_y - k_line_step); return true; }
+			if (key == platform::key::down) { user_scroll_to(_scroll_y + k_line_step); return true; }
+			if (key == platform::key::page_up) { user_scroll_to(_scroll_y - page); return true; }
+			if (key == platform::key::page_down) { user_scroll_to(_scroll_y + page); return true; }
+			if (key == platform::key::space) { user_scroll_to(_scroll_y + (shift ? -page : page)); return true; }
+			if (key == platform::key::home) { user_scroll_to(0); return true; }
+			if (key == platform::key::end) { user_scroll_to(_content_height); return true; }
 			// clang-format on
 			return false;
 		}
@@ -952,12 +956,12 @@ namespace
 	               bool dump_json);
 	int run_self_test(bool network);
 
-	// The find bar's ground: the title bar's colour, so it reads as part of the bar, under the box and the buttons it
-	// holds at its end.
+	// The find bar's ground: the title bar's colour, so it reads as part of the bar, under what it holds at its end - the
+	// box, how many matches there are and which is current, and the buttons to the one before, the next and to close it.
 	class find_bar_element final : public ui::elements
 	{
 	public:
-		find_bar_element()
+		find_bar_element(ui::edit_ptr box, std::unique_ptr<ui::text_element> count, ui::toolbar_ptr tools)
 		{
 			padding(0);
 			margin(0);
@@ -967,7 +971,14 @@ namespace
 			flex_container.align_items = ui::flex_align::center;
 			flex_container.gap = {8, 8};
 			flex_container.padding = {8, 4};
+			add(std::move(box));
+			add(std::move(count));
+			add(std::move(tools));
 		}
+
+		// What it holds, where the constructor put it.
+		ui::edit& box() const { return static_cast<ui::edit&>(*_children[0]); }
+		ui::text_element& count() const { return static_cast<ui::text_element&>(*_children[1]); }
 
 		void render(render::draw_context& dc, const core::pointi element_offset) const override
 		{
@@ -982,25 +993,164 @@ namespace
 		}
 	};
 
-	// ── Browser application ──────────────────────────────────────────────
-	class potato_app final : public ui::shell
+	// What the browser's window shows - the title bar and the toolbars and address box it holds, the find bar and the
+	// page - which the browser keeps and reaches as it needs them. potato_app's first base, so all of it is made before
+	// the shell and outlives the shell's tree, which holds only browser_content laying these out: the shell's window and
+	// a test's window alike refer to them while they last. The title bar refers to the toolbars and the address box's
+	// edit, made before it here so they outlive it.
+	struct browser_parts
 	{
-		browser_options _options;
-		std::shared_ptr<page_element> _page;
-		// The window's content: the title bar over the page.
-		ui::element_ptr _content;
 		// The title bar's history and main menu sit beside the address.
-		ui::title_bar_ptr _title_bar;
 		ui::toolbar_ptr _navigation;
 		ui::toolbar_ptr _back_bar;
 		ui::toolbar_ptr _caption_bar;
 		// The main menu's button, "...".
 		ui::toolbar_ptr _menu_bar;
+		// The address bar: a box with completions, which holds its edit.
+		ui::completion_box_ptr _address_box;
+		std::unique_ptr<ui::title_bar> _title_bar;
+		// Find in page: the bar under the title bar, shown while finding.
+		std::unique_ptr<find_bar_element> _find_bar;
+		std::unique_ptr<page_element> _page;
+	};
+
+	// The window's content: the title bar over the find bar over the page, in a column, as the browser keeps them.
+	class browser_content final : public ui::element
+	{
+		const browser_parts& _parts;
+		ui::flex_container_layout _column;
+
+		std::array<ui::element*, 3> parts() const
+		{
+			return {_parts._title_bar.get(), _parts._find_bar.get(), _parts._page.get()};
+		}
+
+	public:
+		explicit browser_content(const browser_parts& parts) : _parts(parts)
+		{
+			padding(0);
+			_column.direction = ui::flex_direction::column;
+			_column.wrap = ui::flex_wrap::no_wrap;
+			_column.align_items = ui::flex_align::stretch;
+		}
+
+		core::sizei measure(render::measure_context& mc, const int width_limit) const override
+		{
+			return ui::calc_flex_layout(parts(), mc, {width_limit, -1}, _column).extent;
+		}
+
+		void layout(render::measure_context& mc, const core::recti bounds_in) override
+		{
+			bounds = bounds_in;
+			ui::layout_flex_elements(parts(), mc, bounds, _column);
+		}
+
+		void tooltip(ui::hover_bubble& hover, const core::pointi loc, const core::pointi element_offset) const override
+		{
+			for (auto* const part : parts())
+				if (part->is_visible() && part->bounds.offset(element_offset).contains(loc))
+					part->tooltip(hover, loc, element_offset);
+		}
+
+		void hover(ui::interaction_context& ic) override
+		{
+			for (auto* const part : parts()) part->hover(ic);
+		}
+
+		void dispatch_event(const ui::element_event& event) override
+		{
+			for (auto* const part : parts()) part->dispatch_event(event);
+		}
+
+		void visit_children(core::function_ref<void(ui::element&)> visit) const override
+		{
+			for (auto* const part : parts()) visit(*part);
+		}
+	};
+
+	// ── Browser application ──────────────────────────────────────────────
+	// A heading of a page, as the page_text tool lists it
+	struct page_heading
+	{
+		int level = 0;
+		std::string text;
+		std::string id;
+	};
+
+	bool is_block_tag(const std::string_view tag)
+	{
+		return tag == "p" || tag == "div" || tag == "li" || tag == "tr" || tag == "blockquote" || tag == "pre" ||
+		       tag == "section" || tag == "article" || tag == "header" || tag == "footer" || tag == "nav" ||
+		       tag == "main" || tag == "hr" || tag == "br" || tag == "dt" || tag == "dd" || tag == "h1" ||
+		       tag == "h2" || tag == "h3" || tag == "h4" || tag == "h5" || tag == "h6";
+	}
+
+	int heading_level(const std::string_view tag)
+	{
+		return tag.size() == 2 && tag[0] == 'h' && tag[1] >= '1' && tag[1] <= '6' ? tag[1] - '0' : 0;
+	}
+
+	// A page's visible text - scripts, styles and hidden elements left out, a line a block - and its headings
+	struct visible_text
+	{
+		std::string text;
+		std::vector<page_heading> headings;
+
+		explicit visible_text(const webvis::element* root)
+		{
+			walk(root);
+			while (!text.empty() && (text.back() == '\n' || text.back() == ' ')) text.pop_back();
+		}
+
+	private:
+		void line_break()
+		{
+			while (!text.empty() && text.back() == ' ') text.pop_back();
+			if (!text.empty() && text.back() != '\n') text += '\n';
+		}
+
+		void space()
+		{
+			if (!text.empty() && text.back() != ' ' && text.back() != '\n') text += ' ';
+		}
+
+		void word(const std::string_view w)
+		{
+			if (w.empty()) return;
+			space();
+			text += w;
+		}
+
+		void walk(const webvis::element* el)
+		{
+			if (!el || el->skip()) return;
+			const auto kind = el->type();
+			if (kind == el_script || kind == el_style || kind == el_comment || kind == el_title) return;
+			if (!el->is_text_node() && el->get_display() == display_none) return;
+			if (kind == el_text) return word(el->text());
+			if (kind == el_space) return space();
+			const auto& tag = el->get_tag_name();
+			if (kind == el_break || tag == "br") return line_break();
+			const bool block = is_block_tag(tag);
+			if (block) line_break();
+			if (const int level = heading_level(tag); level > 0)
+			{
+				auto heading = el->get_text();
+				while (!heading.empty() && (heading.back() == ' ' || heading.back() == '\n')) heading.pop_back();
+				if (!heading.empty()) headings.push_back({level, std::move(heading), std::string(el->get_attr("id"))});
+			}
+			const size_t n = el->get_children_count();
+			for (size_t i = 0; i < n; ++i) walk(el->get_child(static_cast<int>(i)));
+			if (block) line_break();
+		}
+	};
+
+	class potato_app final : browser_parts, public ui::shell
+	{
+		browser_options _options;
 		std::vector<ui::command_ptr> _caption_commands;
 		ui::command_tooltips _tooltips;
-		// The address bar: a box with completions, its edit, and what it suggests.
-		ui::completion_box_ptr _address_box;
-		ui::edit_ptr _address;
+		// What the address bar suggests.
 		std::shared_ptr<url_provider> _suggestions;
 		ui::command_ptr _back_command;
 		ui::command_ptr _forward_command;
@@ -1008,12 +1158,6 @@ namespace
 		ui::command_ptr _home_command;
 		ui::command_ptr _menu_command;
 
-		// Find in page: the bar under the title bar - its box, how many matches and which is current, and its
-		// buttons - shown while finding.
-		ui::element_ptr _find_bar;
-		ui::edit_ptr _find_box;
-		std::shared_ptr<ui::text_element> _find_count;
-		ui::toolbar_ptr _find_tools;
 		bool _finding = false;
 		// The page's zoom, as one of zoom_levels, and whether the window fills its screen.
 		static constexpr std::array zoom_levels{25,  33,  50,  67,  75,  80,  90,  100, 110,
@@ -1077,17 +1221,38 @@ namespace
 
 		void focus_address()
 		{
-			if (!_address) return;
-			_address->focus();
-			_address->select_all();
+			auto* const edit = address();
+			if (!edit) return;
+			edit->focus();
+			edit->select_all();
 		}
 
 		// The address of the page on screen, back in the bar over whatever was typed there.
 		void restore_address()
 		{
-			if (_address)
-				_address->text(_current_url.empty() && !_history.empty() ? _history[_history_pos].url : _current_url);
+			if (auto* const edit = address())
+				edit->text(_current_url.empty() && !_history.empty() ? _history[_history_pos].url : _current_url);
 		}
+
+		void show_address(const std::string& url) const
+		{
+			if (auto* const edit = address()) edit->text(url);
+		}
+
+		// Whether the address bar, or the find bar's box, has the keyboard; and what the find bar looks for.
+		bool address_focused() const
+		{
+			const auto* const edit = address();
+			return edit && edit->has_focus();
+		}
+
+		bool find_focused() const
+		{
+			const auto* const edit = find_box();
+			return edit && edit->has_focus();
+		}
+
+		std::string find_text() const { return _find_bar ? _find_bar->box().text() : std::string{}; }
 
 		std::vector<std::string> visited_urls() const
 		{
@@ -1162,16 +1327,16 @@ namespace
 		std::vector<ui::command_ptr> history_menu()
 		{
 			constexpr size_t most_shown = 10;
-			const auto alt = [](const char32_t k)
+			const auto alt = [](const platform::key k)
 			{
 				return platform::format_keyboard_accelerator({{k, platform::keyboard_accelerator_t::alt}});
 			};
 
 			std::vector<ui::command_ptr> result{
-				menu_item("history_back", "&Back", icon_index::back, [this] { go_back(); }, alt(platform::keys::LEFT),
+				menu_item("history_back", "&Back", icon_index::back, [this] { go_back(); }, alt(platform::key::left),
 			              can_go_back() ? std::string_view{} : "No page before this one"),
 				menu_item("history_forward", "&Forward", icon_index::forward, [this] { go_forward(); },
-			              alt(platform::keys::RIGHT), can_go_forward() ? std::string_view{} : "No page after this one"),
+			              alt(platform::key::right), can_go_forward() ? std::string_view{} : "No page after this one"),
 			};
 
 			std::set<std::string> listed;
@@ -1198,14 +1363,16 @@ namespace
 		// those boxes has the keyboard, with its own Cut, Copy and Paste.
 		ui::command_ptr edit_row() const
 		{
-			const auto box = _address && _address->has_focus()     ? _address
-			                 : _find_box && _find_box->has_focus() ? _find_box
-			                                                       : ui::edit_ptr{};
+			ui::edit* const address_edit = address();
+			ui::edit* const find_edit = find_box();
+			ui::edit* const box = address_edit && address_edit->has_focus() ? address_edit
+			                      : find_edit && find_edit->has_focus()     ? find_edit
+			                                                                : nullptr;
 			const auto own = box ? box->context_commands({-1, -1}) : std::vector<ui::command_ptr>{};
 			const auto& words = platform::text();
 
 			const auto button = [&](const std::string_view id, const std::string_view name, const icon_index icon,
-			                        const std::string_view word, const char32_t key)
+			                        const std::string_view word, const platform::key key)
 			{
 				const auto found = std::ranges::find_if(own, [word](const ui::command_ptr& c)
 				{ return c && c->text == word; });
@@ -1216,15 +1383,15 @@ namespace
 				result->enable = usable;
 				// The box's own keys, which it takes itself: shown, not bound.
 				result->accelerator_text = platform::format_keyboard_accelerator(
-					{{key, platform::keyboard_accelerator_t::control}});
+					{{key, platform::keyboard_accelerator_t::primary}});
 				if (!usable) result->disabled_reason = box ? "Nothing is selected" : "No text box has the keyboard";
 				return result;
 			};
 
 			auto row = std::make_shared<ui::command>();
-			row->buttons = {button("cut", "Cut", icon_index::cut, words.menu_cut.sv(), U'X'),
-			                button("copy", "Copy", icon_index::copy, words.menu_copy.sv(), U'C'),
-			                button("paste", "Paste", icon_index::paste, words.menu_paste.sv(), U'V')};
+			row->buttons = {button("cut", "Cut", icon_index::cut, words.menu_cut.sv(), platform::key::x),
+			                button("copy", "Copy", icon_index::copy, words.menu_copy.sv(), platform::key::c),
+			                button("paste", "Paste", icon_index::paste, words.menu_paste.sv(), platform::key::v)};
 			return row;
 		}
 
@@ -1244,7 +1411,7 @@ namespace
 		// each named for what it does whatever it shows: reset_zoom at any zoom, full_screen in it or out of it.
 		ui::command_ptr zoom_row()
 		{
-			constexpr auto ctrl = platform::keyboard_accelerator_t::control;
+			constexpr auto ctrl = platform::keyboard_accelerator_t::primary;
 			const auto cell = [](const std::string_view id, const std::string_view name, const icon_index icon,
 			                     std::function<void()> invoke, std::vector<platform::keyboard_accelerator_t> keys,
 			                     const std::string_view why)
@@ -1257,20 +1424,20 @@ namespace
 			};
 
 			auto smaller = cell("zoom_out", "Zoom out", icon_index::zoom_out, [this] { zoom_out(); },
-			                    {{platform::keys::OEM_MINUS, ctrl}, {platform::keys::SUBTRACT, ctrl}},
+			                    {{platform::key::minus, ctrl}, {platform::key::numpad_subtract, ctrl}},
 			                    _zoom == 0 ? "The page is as small as it goes" : std::string_view{});
 			auto usual = cell("reset_zoom", std::format("{}%", zoom_percent()), icon_index::none,
-			                  [this] { set_zoom(usual_zoom); }, {{U'0', ctrl}}, {});
+			                  [this] { set_zoom(usual_zoom); }, {{platform::key::d0, ctrl}}, {});
 			usual->tooltip_text = "Reset zoom";
 			auto larger = cell("zoom_in", "Zoom in", icon_index::zoom_in, [this] { zoom_in(); },
-			                   {{platform::keys::OEM_PLUS, ctrl},
-			                    {platform::keys::OEM_PLUS, ctrl | platform::keyboard_accelerator_t::shift},
-			                    {platform::keys::ADD, ctrl}},
+			                   {{platform::key::equal, ctrl},
+			                    {platform::key::equal, ctrl | platform::keyboard_accelerator_t::shift},
+			                    {platform::key::numpad_add, ctrl}},
 			                   _zoom + 1 == zoom_levels.size() ? "The page is as large as it goes"
 			                                                   : std::string_view{});
 			auto screen = cell("full_screen", _full_screen ? "Exit full screen" : "Full screen",
 			                   _full_screen ? icon_index::exit_full : icon_index::full_screen,
-			                   [this] { set_full_screen(!_full_screen); }, {{platform::keys::F11, 0}}, {});
+			                   [this] { set_full_screen(!_full_screen); }, {{platform::key::f11, 0}}, {});
 
 			auto row = std::make_shared<ui::command>();
 			row->buttons = {std::move(smaller), std::move(usual), std::move(larger), std::move(screen)};
@@ -1285,11 +1452,8 @@ namespace
 			if (_full_screen == full) return;
 			_full_screen = full;
 			if (_title_bar) _title_bar->is_visible(!full);
-			if (const auto f = window())
-			{
-				f->full_screen(full);
-				f->layout();
-			}
+			window().full_screen(full);
+			window().layout();
 		}
 
 		// ── Find in page ──
@@ -1297,16 +1461,17 @@ namespace
 		// it holds looked for again.
 		void open_find()
 		{
-			if (!_find_bar || !_find_box) return;
+			if (!_find_bar) return;
 			if (!_finding)
 			{
 				_finding = true;
 				_find_bar->is_visible(true);
-				if (const auto f = frame()) f->layout();
+				frame().layout();
 			}
-			_find_box->focus();
-			_find_box->select_all();
-			if (_page) _page->find(_find_box->text());
+			auto& box = _find_bar->box();
+			box.focus();
+			box.select_all();
+			if (_page) _page->find(box.text());
 		}
 
 		// Escape, or the bar's close button: the bar goes, the matches are no longer lit, and the page has the
@@ -1317,11 +1482,8 @@ namespace
 			_finding = false;
 			if (_page) _page->find({});
 			_find_bar->is_visible(false);
-			if (const auto f = frame())
-			{
-				f->layout();
-				f->focus();
-			}
+			frame().layout();
+			frame().focus();
 		}
 
 		// F3 and Enter: the next match, Shift with them the one before; with the bar closed, it opens with what was
@@ -1335,10 +1497,11 @@ namespace
 		// How many matches there are and which is current, as the bar shows it: "3/17".
 		void show_find_count(const int current, const int count)
 		{
-			if (!_find_count) return;
-			const auto query = _find_box ? _find_box->text() : std::string{};
-			_find_count->text(query.empty() ? std::string{} : std::format("{}/{}", count > 0 ? current + 1 : 0, count));
-			if (const auto f = frame()) f->invalidate();
+			if (!_find_bar) return;
+			const auto query = _find_bar->box().text();
+			_find_bar->count().text(query.empty() ? std::string{}
+			                                      : std::format("{}/{}", count > 0 ? current + 1 : 0, count));
+			frame().invalidate();
 		}
 
 		// The main menu under "...", as a press on the button opens it: Alt+F, as Edge and Chrome take it - or from
@@ -1346,20 +1509,16 @@ namespace
 		void open_main_menu()
 		{
 			if (_menu_bar && _menu_bar->open_menu(_menu_command)) return;
-			core::recti corner;
-			if (const auto f = frame())
-			{
-				const auto top_right = f->client_to_screen({f->client_extent().cx, 0});
-				corner = {top_right.x - 1, top_right.y, top_right.x, top_right.y + 1};
-			}
-			track_menu(frame(), corner, main_menu());
+			auto& f = frame();
+			const auto top_right = f.client_to_screen({f.client_extent().cx, 0});
+			track_menu(f, {top_right.x - 1, top_right.y, top_right.x, top_right.y + 1}, main_menu());
 		}
 
 		ui::element_ptr build_ui()
 		{
 			// ── Toolbar ──
 			// key() takes Chrome's keys for these, which their tooltips name.
-			const auto key_text = [](const char32_t key, const uint32_t state)
+			const auto key_text = [](const platform::key key, const uint32_t state)
 			{
 				return platform::format_keyboard_accelerator({{key, state}});
 			};
@@ -1367,15 +1526,15 @@ namespace
 			_back_command = make_command("Back", [this] { go_back(); });
 			_back_command->icon = icon_index::back;
 			_back_command->toolbar_text.clear();
-			_back_command->accelerator_text = key_text(platform::keys::LEFT, alt);
+			_back_command->accelerator_text = key_text(platform::key::left, alt);
 			_forward_command = make_command("Forward", [this] { go_forward(); });
 			_forward_command->icon = icon_index::forward;
 			_forward_command->toolbar_text.clear();
-			_forward_command->accelerator_text = key_text(platform::keys::RIGHT, alt);
+			_forward_command->accelerator_text = key_text(platform::key::right, alt);
 			_refresh_command = make_command("Refresh", [this] { reload(); });
 			_refresh_command->icon = icon_index::refresh;
 			_refresh_command->toolbar_text.clear();
-			_refresh_command->accelerator_text = key_text(platform::keys::F5, 0);
+			_refresh_command->accelerator_text = key_text(platform::key::f5, 0);
 			// The start page, as About Potato opens it.
 			_home_command = make_command("Home", [this] { navigate("res://test.htm", false); });
 			_home_command->icon = icon_index::home;
@@ -1384,7 +1543,8 @@ namespace
 			_menu_command = make_command("Settings and more");
 			_menu_command->icon = icon_index::more;
 			_menu_command->toolbar_text.clear();
-			_menu_command->tooltip_text = "Settings and more (Alt+F)";
+			_menu_command->tooltip_text = platform::alt_activates_menu_bar ? "Settings and more (Alt+F)"
+			                                                               : "Settings and more";
 			_menu_command->menu = [this]
 			{
 				return main_menu();
@@ -1402,7 +1562,7 @@ namespace
 			_back_bar = ui::make_toolbar(toolbar_style, {_back_command});
 			ui::toolbar_styles caption_style;
 			caption_style.button_extent = {40, 40};
-			_caption_commands = ui::make_caption_commands(window(), [this] { window()->close(); });
+			_caption_commands = ui::make_caption_commands(window(), [this] { window().close(); });
 			_caption_bar = ui::make_toolbar(caption_style, _caption_commands);
 			_menu_bar = ui::make_toolbar(caption_style, {_menu_command});
 
@@ -1410,8 +1570,14 @@ namespace
 			// Enter opens it, or else what was typed; Escape puts the page's address back. Either hands the keyboard
 			// back to the page, and the shortcuts the box has no use for - Ctrl+O - reach key().
 			_suggestions = std::make_shared<url_provider>();
-			_suggestions->visited = [this] { return visited_urls(); };
-			_suggestions->open = [this](const std::string& text) { navigate_typed(text); };
+			_suggestions->visited = [this]
+			{
+				return visited_urls();
+			};
+			_suggestions->open = [this](const std::string& text)
+			{
+				navigate_typed(text);
+			};
 
 			ui::completion_box::options address_options;
 			address_options.cue = "Address";
@@ -1426,21 +1592,18 @@ namespace
 			{
 				if (reason == ui::completion_box::end_reason::focus_lost) return;
 				if (reason == ui::completion_box::end_reason::cancelled) restore_address();
-				frame()->focus();
+				frame().focus();
 			}});
 			_address_box->default_provider(_suggestions);
-			_address = _address_box->edit();
-			_address->text("about:blank");
+			_address_box->edit()->text("about:blank");
 
 			ui::title_bar_parts parts;
-			parts.leading = _navigation;
-			parts.leading_compact = _back_bar;
-			parts.menu = _menu_bar;
-			parts.caption = _caption_bar;
-			_title_bar = std::make_shared<ui::title_bar>(parts);
-			_title_bar->name(icon_index::app, "Potato");
-			_title_bar->logo(platform::load_app_icon());
-			_title_bar->address(_address);
+			parts.leading = _navigation.get();
+			parts.leading_compact = _back_bar.get();
+			parts.menu = _menu_bar.get();
+			parts.caption = _caption_bar.get();
+			_title_bar = ui::make_title_bar(window(), parts, icon_index::app, "Potato", _address_box->edit(),
+			                                _menu_command);
 
 			// ── Find in page ──
 			// Under the title bar while finding, as Chrome's find box is: what is looked for, how many matches and
@@ -1449,13 +1612,13 @@ namespace
 			ui::edit_styles find_styles;
 			find_styles.cue = "Find in page";
 			find_styles.forwards_unhandled_keys = true;
-			_find_box = ui::text_input({}, [this](const std::string& text)
+			auto find_box = ui::text_input({}, [this](const std::string& text)
 			{
 				if (_page) _page->find(text);
 			}, find_styles);
-			_find_box->flex.basis = 280;
-			_find_count = ui::label({});
-			_find_count->flex.basis = 64;
+			find_box->flex.basis = 280;
+			auto find_count = ui::label({});
+			find_count->flex.basis = 64;
 			const auto find_button = [](const std::string_view name, const icon_index icon,
 			                            const platform::keyboard_accelerator_t keys, std::function<void()> invoke)
 			{
@@ -1468,25 +1631,23 @@ namespace
 			};
 			ui::toolbar_styles find_style;
 			find_style.button_extent = {30, 30};
-			_find_tools = ui::make_toolbar(find_style,
-			                               {find_button("Previous match", icon_index::previous,
-			                                            {platform::keys::F3, platform::keyboard_accelerator_t::shift},
-			                                            [this] { find_step(false); }),
-			                                find_button("Next match", icon_index::next, {platform::keys::F3, 0},
-			                                            [this] { find_step(true); }),
-			                                find_button("Close find bar", icon_index::close, {platform::keys::ESCAPE, 0},
-			                                            [this] { close_find(); })});
-			const auto find_bar = std::make_shared<find_bar_element>();
-			find_bar->add(_find_box);
-			find_bar->add(_find_count);
-			find_bar->add(_find_tools);
-			find_bar->is_visible(false);
-			_find_bar = find_bar;
+			auto find_tools = ui::make_toolbar(find_style,
+			                                   {find_button("Previous match", icon_index::previous,
+			                                                {platform::key::f3,
+			                                                 platform::keyboard_accelerator_t::shift},
+			                                                [this] { find_step(false); }),
+			                                    find_button("Next match", icon_index::next, {platform::key::f3, 0},
+			                                                [this] { find_step(true); }),
+			                                    find_button("Close find bar", icon_index::close,
+			                                                {platform::key::escape, 0}, [this] { close_find(); })});
+			_find_bar = std::make_unique<find_bar_element>(std::move(find_box), std::move(find_count),
+			                                               std::move(find_tools));
+			_find_bar->is_visible(false);
 
 			// ── Content ──
-			_page = std::make_shared<page_element>();
-			_page->set_callbacks([this] { frame()->invalidate(); },
-			                     [this](platform::cursor c) { frame()->set_cursor(c); });
+			_page = std::make_unique<page_element>();
+			_page->set_callbacks([this] { frame().invalidate(); },
+			                     [this](const platform::cursor c) { frame().set_cursor(c); });
 			_page->set_on_open([this](const std::string& url) { navigate(url); });
 			_page->set_on_title([this](const std::string& title) { show_title(title); });
 			_page->set_on_diagnostic([this](const std::string& message) { eval_log(message); });
@@ -1504,26 +1665,19 @@ namespace
 			_page->set_on_find([this](const int current, const int count) { show_find_count(current, count); });
 			_page->zoom(zoom_percent() / 100.0);
 
-			auto content = std::make_shared<ui::elements>();
-			content->padding(0);
-			content->flex_container.direction = ui::flex_direction::column;
-			content->flex_container.wrap = ui::flex_wrap::no_wrap;
-			content->flex_container.align_items = ui::flex_align::stretch;
-			content->add(_title_bar);
-			content->add(_find_bar);
-			content->add(_page);
-			_content = content;
-			return content;
+			const browser_parts& shown = *this;
+			return std::make_unique<browser_content>(shown);
 		}
 
 		// --eval: with --png: draws the whole window - its title bar and the page - into a PNG as the run ends.
 		void capture_window()
 		{
 			const auto& path = _options.capture.png_path;
-			if (path.empty() || !_content) return;
+			auto* const shown = content();
+			if (path.empty() || !shown) return;
 			const core::sizei extent{_options.width_given ? _options.layout_width : 1280,
 			                         _options.capture.height > 0 ? _options.capture.height : 900};
-			const auto picture = ui::render_to_surface(_content, extent, core::color(core::rgb(255, 255, 255)));
+			const auto picture = ui::render_to_surface(*shown, extent, core::color(core::rgb(255, 255, 255)));
 			const bool written = picture && write_png_file(path, *picture);
 			eval_log(written ? std::format("Window captured {}x{} to {}", extent.cx, extent.cy, path)
 			                 : std::format("Window capture failed: {}", path));
@@ -1539,7 +1693,7 @@ namespace
 			    same_document(_history[_history_pos].url, _current_url))
 				_history[_history_pos].title = title;
 			if (!_eval_url.empty() && !title.empty()) eval_log(std::format("Title: {}", title));
-			if (const auto f = window()) f->title(title.empty() ? std::string("Potato") : title + " - Potato");
+			window().title(title.empty() ? std::string("Potato") : title + " - Potato");
 			if (_title_bar)
 			{
 				// The bar shares its row with the address, so a long title is cut short.
@@ -1655,47 +1809,49 @@ namespace
 				}
 
 				const uint64_t token = _load_token;
-				std::weak_ptr<potato_app> weak_self = std::static_pointer_cast<potato_app>(shared_from_this());
 				auto body = std::make_shared<std::string>();
 				auto type = std::make_shared<std::string>();
 				// Written on the session's worker before the body, read once the completion reaches the UI thread.
 				auto landed = std::make_shared<std::string>();
+				// The session calls back on its workers, which hand each answer to the UI thread, where it reaches the
+				// browser only while the browser is there.
+				auto headers = _scope.guard(
+					[this, url](const int status, const std::string& content_type, const uint64_t content_length)
+				{
+					eval_log(std::format("Navigation headers: HTTP {}, type={}, length={}: {}", status, content_type,
+					                     content_length, url));
+				});
+				auto finished = _scope.guard([this, url, token](const std::string& where, const std::string& page,
+				                                                const std::string& page_type, const std::string& error)
+				{ on_download_complete(token, url, where, page, page_type, error); });
 				platform::async_http_callbacks cb;
 				cb.on_url = [landed](std::string where)
 				{
 					*landed = std::move(where);
 				};
 				cb.on_headers =
-					[weak_self, type, url](const int status, std::string content_type, const uint64_t content_length)
+					[headers, type](const int status, std::string content_type, const uint64_t content_length)
 				{
 					platform::run_ui(
-						[weak_self, type, url, status, content_type = std::move(content_type), content_length]
+						[headers, type, status, content_type = std::move(content_type), content_length]() mutable
 					{
 						*type = content_type;
-						if (const auto self = weak_self.lock())
-							self->eval_log(std::format("Navigation headers: HTTP {}, type={}, length={}: {}", status,
-							                           content_type, content_length, url));
+						headers(status, content_type, content_length);
 					});
 				};
 				cb.on_data = [body](const uint8_t* data, const size_t size)
 				{
 					body->append(reinterpret_cast<const char*>(data), size);
 				};
-				cb.on_complete = [weak_self, body, type, landed, url, token]
+				cb.on_complete = [finished, body, type, landed, url]
 				{
-					platform::run_ui([weak_self, body, type, landed, url, token]
-					{
-						if (const auto self = weak_self.lock())
-							self->on_download_complete(token, url, redirected_url(url, *landed), *body, *type, {});
-					});
+					platform::run_ui([finished, body, type, landed, url]() mutable
+					{ finished(redirected_url(url, *landed), *body, *type, std::string{}); });
 				};
-				cb.on_error = [weak_self, url, token](std::string error)
+				cb.on_error = [finished, url](std::string error)
 				{
-					platform::run_ui([weak_self, url, token, error = std::move(error)]
-					{
-						if (const auto self = weak_self.lock())
-							self->on_download_complete(token, url, url, {}, {}, error);
-					});
+					platform::run_ui([finished, url, error = std::move(error)]() mutable
+					{ finished(url, std::string{}, std::string{}, error); });
 				};
 
 				// The fragment is for the browser, never the server.
@@ -1729,7 +1885,7 @@ namespace
 			if (url != asked)
 			{
 				eval_log(std::format("Navigation redirected: {}", url));
-				if (_address) _address->text(url);
+				show_address(url);
 				if (_history_pos < _history.size() && _history[_history_pos].url == asked)
 					_history[_history_pos].url = url;
 			}
@@ -1764,9 +1920,9 @@ namespace
 		// scroll_y is where a page reached through the history was left, or -1.
 		void show(const std::string& url, const bool traversal, const int scroll_y = -1)
 		{
-			if (_address) _address->text(url);
-			const bool in_page = _page && _page->has_document() && !_pending &&
-			                     (traversal || url.find('#') != std::string::npos) && same_document(url, _current_url);
+			show_address(url);
+			const bool in_page = _page && _page->has_document() && !_pending && (traversal || url.contains('#')) &&
+			                     same_document(url, _current_url);
 			if (in_page)
 			{
 				_current_url = url;
@@ -1808,7 +1964,7 @@ namespace
 			const auto url = typed_url(text, *this);
 			if (url.empty())
 			{
-				if (_address && !_history.empty()) _address->text(_history[_history_pos].url);
+				if (!_history.empty()) show_address(_history[_history_pos].url);
 				return;
 			}
 			navigate(url, false);
@@ -1819,7 +1975,7 @@ namespace
 		{
 			if (_history.empty()) return;
 			const auto url = _history[_history_pos].url;
-			if (_address) _address->text(url);
+			show_address(url);
 			// A reload keeps the reader's place, as a browser's does.
 			_pending_restore = _page ? _page->scroll_position() : -1;
 			load(url);
@@ -1924,9 +2080,9 @@ namespace
 		std::vector<ui::command_ptr> main_menu()
 		{
 			auto open = menu_item("open_file", "&Open file...", icon_index::open, [this] { choose_local_file(); });
-			open->accelerators.push_back({U'O', platform::keyboard_accelerator_t::control});
+			open->accelerators.push_back({platform::key::o, platform::keyboard_accelerator_t::primary});
 			auto find = menu_item("find", "&Find...", icon_index::find, [this] { open_find(); });
-			find->accelerators.push_back({U'F', platform::keyboard_accelerator_t::control});
+			find->accelerators.push_back({platform::key::f, platform::keyboard_accelerator_t::primary});
 			return {
 				std::move(open),
 				nullptr,
@@ -1941,22 +2097,22 @@ namespace
 				nullptr,
 				menu_item("about_potato", "&About Potato", icon_index::about,
 			              [this] { navigate("res://test.htm", false); }),
-				menu_item("exit", "&Exit", icon_index::exit, [this] { window()->close(); }),
+				menu_item("exit", "&Exit", icon_index::exit, [this] { window().close(); }),
 			};
 		}
 
 		// The title bar's "..." button, the bar it is the button of, and the address bar and the box it is the edit of.
 		const ui::command_ptr& menu_command() const { return _menu_command; }
-		const ui::toolbar_ptr& menu_bar() const { return _menu_bar; }
-		const ui::edit_ptr& address() const { return _address; }
+		ui::toolbar* menu_bar() const { return _menu_bar.get(); }
+		ui::edit* address() const { return _address_box ? _address_box->edit() : nullptr; }
 		const ui::completion_box_ptr& address_box() const { return _address_box; }
 		// The page, and what finding, zooming and full screen show of it, for the tests.
-		const std::shared_ptr<page_element>& page() const { return _page; }
+		page_element* page() const { return _page.get(); }
 		bool finding() const { return _finding; }
-		const ui::edit_ptr& find_box() const { return _find_box; }
-		std::string find_count() const { return _find_count ? _find_count->text() : std::string{}; }
+		ui::edit* find_box() const { return _find_bar ? &_find_bar->box() : nullptr; }
+		std::string find_count() const { return _find_bar ? _find_bar->count().text() : std::string{}; }
 		bool full_screen() const { return _full_screen; }
-		const ui::title_bar_ptr& title_bar() const { return _title_bar; }
+		ui::title_bar* title_bar() const { return _title_bar.get(); }
 
 		static ui::shell_options window_options()
 		{
@@ -1986,8 +2142,9 @@ namespace
 			// Evaluation runs are automated, so keep their window off the desktop.
 			initial_options().offscreen = !_options.eval_url.empty();
 			// An agent's session or a single tool call: libdesktop's agent mode.
-			if (serve_agent(command_line)) return true;
-			return _options.console;
+			const bool console = serve_agent(command_line);
+			if (agent()) add_agent_tools(*agent());
+			return console || _options.console;
 		}
 
 		int run_console_mode() override
@@ -2035,18 +2192,22 @@ namespace
 
 		// The keys the main menu's accelerators leave, which the shell tries first (build_ui adds the menu to its
 		// commands).
-		bool key(const char32_t key, const platform::key_state keys) override
+		bool key(const platform::key key, const platform::key_state keys) override
 		{
 			const auto plain = !keys.control && !keys.alt && !keys.alt_graph;
-			// Alt+F opens the main menu, as Edge and Chrome open theirs - from the address bar too
-			if (key == U'F' && keys.alt && !keys.control && !keys.shift && !keys.alt_graph)
+			// Alt+F opens the main menu on Windows/Linux (as Edge and Chrome do), without stealing Option+F on macOS.
+			if constexpr (platform::alt_activates_menu_bar)
 			{
-				open_main_menu();
-				return true;
+				if (key == platform::key::f && keys.alt && !keys.control && !keys.shift && !keys.alt_graph)
+				{
+					open_main_menu();
+					return true;
+				}
 			}
 			// Chrome's keys for the address bar: Ctrl+L, Alt+D and F6.
-			if ((key == U'L' && keys.control && !keys.alt && !keys.shift) ||
-			    (key == U'D' && keys.alt && !keys.control && !keys.shift) || (key == platform::keys::F6 && plain))
+			if ((key == platform::key::l && keys.control && !keys.alt && !keys.shift) ||
+			    (key == platform::key::d && keys.alt && !keys.control && !keys.shift) ||
+			    (key == platform::key::f6 && plain))
 			{
 				focus_address();
 				return true;
@@ -2055,40 +2216,40 @@ namespace
 			// Ctrl+R.
 			const auto alt_alone = keys.alt && !keys.control && !keys.shift && !keys.alt_graph;
 			// clang-format off
-			if (alt_alone && key == platform::keys::LEFT) { go_back(); return true; }
-			if (alt_alone && key == platform::keys::RIGHT) { go_forward(); return true; }
+			if (alt_alone && key == platform::key::left) { go_back(); return true; }
+			if (alt_alone && key == platform::key::right) { go_forward(); return true; }
 			// clang-format on
-			if ((key == platform::keys::F5 && plain) || (key == U'R' && keys.control && !keys.alt && !keys.shift))
+			if ((key == platform::key::f5 && plain) ||
+			    (key == platform::key::r && keys.control && !keys.alt && !keys.shift))
 			{
 				reload();
 				return true;
 			}
 			// Find in page: F3 and Enter in the find box step through the matches, Shift with them backwards, and
 			// Escape closes the bar.
-			if (key == platform::keys::F3 && plain)
+			if (key == platform::key::f3 && plain)
 			{
 				find_step(!keys.shift);
 				return true;
 			}
-			if (_finding && _find_box && _find_box->has_focus() && key == platform::keys::RETURN && plain)
+			if (_finding && find_focused() && key == platform::key::enter && plain)
 			{
 				find_step(!keys.shift);
 				return true;
 			}
-			if (_finding && key == platform::keys::ESCAPE && plain && !keys.shift &&
-			    !(_address && _address->has_focus()))
+			if (_finding && key == platform::key::escape && plain && !keys.shift && !address_focused())
 			{
 				close_find();
 				return true;
 			}
 			// The keyboard's browser keys, which type nothing, wherever the keyboard is.
 			// clang-format off
-			if (key == platform::keys::BROWSER_BACK) { go_back(); return true; }
-			if (key == platform::keys::BROWSER_FORWARD) { go_forward(); return true; }
-			if (key == platform::keys::BROWSER_REFRESH) { reload(); return true; }
-			if (key == platform::keys::BROWSER_HOME) { navigate("res://test.htm", false); return true; }
+			if (key == platform::key::browser_back) { go_back(); return true; }
+			if (key == platform::key::browser_forward) { go_forward(); return true; }
+			if (key == platform::key::browser_refresh) { reload(); return true; }
+			if (key == platform::key::browser_home) { navigate("res://test.htm", false); return true; }
 			// clang-format on
-			if (key == platform::keys::BROWSER_STOP || key == platform::keys::MEDIA_STOP)
+			if (key == platform::key::browser_stop || key == platform::key::media_stop)
 			{
 				if (_pending)
 				{
@@ -2097,15 +2258,13 @@ namespace
 				}
 				return true;
 			}
-			if ((_address && _address->has_focus()) || (_find_box && _find_box->has_focus())) return false;
+			if (address_focused() || find_focused()) return false;
 			return _page && _page->key_down(key, keys);
 		}
 
 		ui::focus_mode focus_mode() const override
 		{
-			return (_address && _address->has_focus()) || (_find_box && _find_box->has_focus())
-			           ? ui::focus_mode::text_edit
-			           : ui::focus_mode::view;
+			return address_focused() || find_focused() ? ui::focus_mode::text_edit : ui::focus_mode::view;
 		}
 
 		// The window's place is the one it has out of full screen.
@@ -2122,7 +2281,7 @@ namespace
 			if (!_title_changed) return;
 			_title_changed = false;
 			// Any control asks its window to lay the tree out again.
-			if (_address) _address->invalidate_layout();
+			if (auto* const edit = address()) edit->invalidate_layout();
 		}
 
 		// What an agent's screenshot waits for: the page and what it names, until they have come.
@@ -2136,11 +2295,486 @@ namespace
 			return result;
 		}
 
+		core::mcp::server_info agent_info() override
+		{
+			return {.name = "Potato",
+			        .version = "1.0.0",
+			        .instructions =
+			            "Potato is a lightweight HTML/CSS web browser built on its own libwebvis layout engine. "
+			            "Use navigate to open local HTML/text files, res://test.htm, or web URLs (web URLs require "
+			            "-mcp-allow:network). Use page_text to read visible text and headings, page_links to list "
+			            "links, click_link to follow a link by text or href, page_scroll to scroll or jump to an "
+			            "anchor, page_find to search in the page, page_inspect to inspect CSS layout boxes and "
+			            "anomalies, and screenshot (with -mcp-allow:capture) to see rendered pages."};
+		}
+
+		std::vector<std::pair<std::string, std::string>> agent_help() override
+		{
+			return {
+				{"overview",
+			     "Browsing and inspecting HTML/CSS in Potato:\n"
+			     "- navigate opens a local file, res://test.htm, or http(s) URL (network tier required for web URLs) "
+			     "and waits for stylesheets and images to finish loading.\n"
+			     "- page_text extracts visible rendered text (paginated by offset/max_chars) and document headings.\n"
+			     "- page_links lists visible <a> links with text and resolved hrefs.\n"
+			     "- click_link clicks a link by text (through the pointer) or follows a link by href.\n"
+			     "- page_scroll scrolls by y, delta, fraction (0..1), anchor (#id), or top/bottom.\n"
+			     "- page_find searches in the page and steps through matches.\n"
+			     "- page_inspect reports layout stats, layout anomalies (overflow, negative boxes, unsized images) "
+			     "and the box tree up to max_depth.\n"
+			     "- command_run runs history_back, history_forward, zoom_in, zoom_out, reset_zoom, full_screen, etc."},
+			};
+		}
+
+		void ensure_page_laid_out()
+		{
+			if (_page && _page->has_document() && _page->layout_width() == 0) frame().redraw_now();
+		}
+
+		core::mcp::tool_result make_agent_view_result(const bool settled = true)
+		{
+			core::json::writer json;
+			json.object();
+			auto text = agent_view(json, 20);
+			json.boolean("settled", settled).end_object();
+			return core::mcp::structured_result(std::move(text), json.str());
+		}
+
+		void add_navigation_agent_tools(ui::agent_host& host)
+		{
+			const auto ensure_laid_out = [this] { ensure_page_laid_out(); };
+			const auto view_result = [this](const bool settled = true) { return make_agent_view_result(settled); };
+			const auto network_allowed = [&host] { return host.is_console() || host.options().allow.network; };
+
+			{
+				core::mcp::tool t;
+				t.name = "navigate";
+				t.title = "Open a URL or local file";
+				t.description =
+					"Navigates to a local HTML/text file, res://test.htm, or an http(s) URL (web URLs require "
+					"-mcp-allow:network), waits for the page and its stylesheets/images to settle, and returns the "
+					"updated page state.";
+				t.input_schema =
+					R"json({"type":"object","properties":{"url":{"type":"string","minLength":1,"description":"URL, bare hostname, res://test.htm, or local file path"},"wait_s":{"type":"number","minimum":0,"maximum":60,"description":"Max seconds to wait for resources to load (default 20)"}},"required":["url"],"additionalProperties":false})json";
+				t.annotations.open_world = true;
+				t.handler = [this, &host, view_result, network_allowed](const core::mcp::call_ptr& call)
+				{
+					if (host.refused_while_modal(call)) return;
+					const auto target = typed_url(call->text("url"), *this);
+					if (target.empty()) return call->finish(core::mcp::tool_result::error("Give a URL or file path."));
+					if (is_web_url(target) && !network_allowed())
+					{
+						return call->finish(core::mcp::tool_result::error(
+							"Opening web URLs needs -mcp-allow:network (local files and res://test.htm need none)."));
+					}
+					const bool is_res = target.size() >= 6 && nicmp(target.data(), "res://", 6) == 0;
+					if (!is_web_url(target) && !is_res)
+					{
+						std::string_view doc_part = target;
+						if (const auto hash = doc_part.find('#'); hash != std::string_view::npos)
+							doc_part = doc_part.substr(0, hash);
+						const auto full_path = absolute_file_path(target);
+						const auto doc_path = absolute_file_path(doc_part);
+						if (platform::is_directory(full_path) || platform::is_directory(doc_path))
+						{
+							return call->finish(
+								core::mcp::tool_result::error(std::format("Cannot open a folder: {}", target)));
+						}
+						if (!platform::exists(full_path) && !platform::exists(doc_path))
+						{
+							return call->finish(
+								core::mcp::tool_result::error(std::format("File not found: {}", target)));
+						}
+					}
+					navigate(target, false);
+					host.answer_when(call, "navigate", [&host] { return host.settled(); }, 0.15,
+					                 call->number("wait_s").value_or(20.0), false, [this, view_result](const bool met)
+					{
+						frame().redraw_now();
+						return view_result(met);
+					});
+				};
+				host.add(std::move(t), ui::agent_tier::read, true);
+			}
+
+			{
+				core::mcp::tool t;
+				t.name = "click_link";
+				t.title = "Follow a link on the page";
+				t.description =
+					"Follows a link on the current page by its visible text (clicked through the pointer) or by its "
+					"href (resolved URL or raw href), waits for navigation to settle, and returns the updated page "
+					"state.";
+				t.input_schema =
+					R"json({"type":"object","properties":{"text":{"type":"string","description":"Visible link text substring to click"},"href":{"type":"string","description":"Exact or relative href to follow"},"wait_s":{"type":"number","minimum":0,"maximum":60,"description":"Max seconds to wait for navigation (default 20)"}},"additionalProperties":false})json";
+				t.handler =
+					[this, &host, ensure_laid_out, view_result, network_allowed](const core::mcp::call_ptr& call)
+				{
+					if (host.refused_while_modal(call)) return;
+					ensure_laid_out();
+					if (!_page || !_page->has_document())
+						return call->finish(core::mcp::tool_result::error("No page is loaded."));
+					const auto text = call->text("text");
+					const auto href = call->text("href");
+					if (text.empty() && href.empty())
+						return call->finish(core::mcp::tool_result::error("Specify text or href to click."));
+
+					if (!href.empty())
+					{
+						auto resolved = _current_url.empty() ? href : platform::resolve_url(_current_url, href);
+						if (resolved.empty()) resolved = href;
+						if (is_web_url(resolved) && !network_allowed())
+						{
+							return call->finish(
+								core::mcp::tool_result::error("Following a web link needs -mcp-allow:network."));
+						}
+						navigate(resolved, false);
+					}
+					else if (!_page->click_link(text))
+					{
+						return call->finish(
+							core::mcp::tool_result::error(std::format("No visible link contains '{}'.", text)));
+					}
+
+					host.answer_when(call, "click_link", [&host] { return host.settled(); }, 0.15,
+					                 call->number("wait_s").value_or(20.0), false, [this, view_result](const bool met)
+					{
+						frame().redraw_now();
+						return view_result(met);
+					});
+				};
+				host.add(std::move(t), ui::agent_tier::read, true);
+			}
+		}
+
+		void add_content_agent_tools(ui::agent_host& host)
+		{
+			add_page_text_tool(host);
+			add_page_links_tool(host);
+		}
+
+		void add_page_text_tool(ui::agent_host& host)
+		{
+			core::mcp::tool t;
+			t.name = "page_text";
+			t.title = "Read visible page text and headings";
+			t.description =
+				"Extracts the visible text of the current page (skipping hidden elements, scripts and styles) "
+				"and lists its headings (h1-h6). Supports offset and max_chars pagination.";
+			t.input_schema =
+				R"json({"type":"object","properties":{"offset":{"type":"integer","minimum":0,"description":"Character offset to start from (default 0)"},"max_chars":{"type":"integer","minimum":100,"maximum":100000,"description":"Maximum characters to return (default 12000)"}},"additionalProperties":false})json";
+			t.annotations.read_only = true;
+			t.annotations.idempotent = true;
+			t.handler = [this](const core::mcp::call_ptr& call)
+			{
+				ensure_page_laid_out();
+				auto* const d = _page ? _page->doc() : nullptr;
+				if (!d || !d->root()) return call->finish(core::mcp::tool_result::error("No page is loaded."));
+
+				const visible_text page(d->root());
+				const auto& full = page.text;
+				const auto& headings = page.headings;
+
+				const size_t offset = static_cast<size_t>(call->number("offset").value_or(0));
+				const size_t max_chars = static_cast<size_t>(call->number("max_chars").value_or(12000));
+				const size_t start = std::min(offset, full.size());
+				size_t end = std::min(full.size(), start + max_chars);
+				// Avoid splitting a multi-byte UTF-8 character.
+				while (end < full.size() && (static_cast<unsigned char>(full[end]) & 0xC0) == 0x80) ++end;
+				const auto slice = full.substr(start, end - start);
+
+				core::json::writer json;
+				json.object()
+					.text("url", _current_url)
+					.text("title", _page_title)
+					.integer("total_chars", static_cast<int64_t>(full.size()))
+					.integer("offset", static_cast<int64_t>(start))
+					.boolean("more", end < full.size())
+					.key("headings")
+					.array();
+				for (const auto& h : headings)
+				{
+					json.object().integer("level", h.level).text("text", h.text);
+					if (!h.id.empty()) json.text("id", h.id);
+					json.end_object();
+				}
+				json.end_array().text("text", slice).end_object();
+				call->finish(core::mcp::structured_result(std::format("{} ({})\n\n{}",
+				                                                      _page_title.empty() ? _current_url : _page_title,
+				                                                      _current_url, slice),
+				                                          json.str()));
+			};
+			host.add(std::move(t), ui::agent_tier::read, true);
+		}
+
+		void add_page_links_tool(ui::agent_host& host)
+		{
+			core::mcp::tool t;
+			t.name = "page_links";
+			t.title = "List links on the page";
+			t.description = "Lists visible links (<a href=...>) on the current page with their text and resolved URLs. "
+							"Optionally narrows by contains and caps by limit.";
+			t.input_schema =
+				R"json({"type":"object","properties":{"contains":{"type":"string","description":"Optional case-insensitive filter on link text or href"},"limit":{"type":"integer","minimum":1,"maximum":1000,"description":"Maximum links to return (default 100)"}},"additionalProperties":false})json";
+			t.annotations.read_only = true;
+			t.annotations.idempotent = true;
+			t.handler = [this](const core::mcp::call_ptr& call)
+			{
+				ensure_page_laid_out();
+				auto* const d = _page ? _page->doc() : nullptr;
+				if (!d || !d->root()) return call->finish(core::mcp::tool_result::error("No page is loaded."));
+
+				const auto filter = call->text("contains");
+				const size_t limit = static_cast<size_t>(call->number("limit").value_or(100));
+				struct link_entry
+				{
+					std::string text;
+					std::string href;
+					std::string raw_href;
+				};
+				std::vector<link_entry> links;
+				size_t total = 0;
+
+				const std::function<void(const webvis::element*)> walk = [&](const webvis::element* el)
+				{
+					if (!el || el->skip()) return;
+					if (!el->is_text_node() && el->get_display() == display_none) return;
+					if (el->type() == el_anchor)
+					{
+						const auto raw = el->get_attr("href");
+						if (!raw.empty())
+						{
+							std::string text = el->get_text();
+							std::string clean;
+							bool space = false;
+							for (const char c : text)
+							{
+								if (c == ' ' || c == '\t' || c == '\r' || c == '\n')
+								{
+									space = !clean.empty();
+								}
+								else
+								{
+									if (space) clean += ' ';
+									space = false;
+									clean += c;
+								}
+							}
+							auto resolved = _current_url.empty() ? std::string(raw)
+							                                     : platform::resolve_url(_current_url, raw);
+							if (resolved.empty()) resolved = std::string(raw);
+							const bool match = filter.empty() || core::ifind(clean, filter) != std::string_view::npos ||
+							                   core::ifind(resolved, filter) != std::string_view::npos;
+							if (match)
+							{
+								++total;
+								if (links.size() < limit)
+									links.push_back({std::move(clean), std::move(resolved), std::string(raw)});
+							}
+						}
+					}
+					const size_t n = el->get_children_count();
+					for (size_t i = 0; i < n; ++i) walk(el->get_child(static_cast<int>(i)));
+				};
+				walk(d->root());
+
+				core::json::writer json;
+				json.object().integer("total", static_cast<int64_t>(total)).key("links").array();
+				std::string summary = std::format("{} links (showing {}):", total, links.size());
+				for (const auto& l : links)
+				{
+					json.object().text("text", l.text).text("href", l.href).text("raw_href", l.raw_href).end_object();
+					summary += std::format("\n  [{}] -> {}", l.text.empty() ? "(no text)" : l.text, l.href);
+				}
+				json.end_array().end_object();
+				call->finish(core::mcp::structured_result(std::move(summary), json.str()));
+			};
+			host.add(std::move(t), ui::agent_tier::read, true);
+		}
+
+		void add_interaction_agent_tools(ui::agent_host& host)
+		{
+			const auto ensure_laid_out = [this] { ensure_page_laid_out(); };
+
+			{
+				core::mcp::tool t;
+				t.name = "page_scroll";
+				t.title = "Scroll the page";
+				t.description = "Scrolls the page by absolute CSS pixels (y), relative CSS pixels (delta), fraction of "
+								"scrollable height (fraction 0..1), fragment anchor id (anchor), or to='top'/'bottom'.";
+				t.input_schema =
+					R"json({"type":"object","properties":{"y":{"type":"integer","minimum":0,"description":"Absolute scroll offset in CSS pixels"},"delta":{"type":"integer","description":"Relative scroll change in CSS pixels (positive scrolls down)"},"fraction":{"type":"number","minimum":0,"maximum":1,"description":"Scroll position as a fraction 0..1"},"anchor":{"type":"string","description":"Element id or <a name> to scroll to"},"to":{"type":"string","enum":["top","bottom"],"description":"Jump to top or bottom"}},"additionalProperties":false})json";
+				t.annotations.read_only = true;
+				t.handler = [this, ensure_laid_out](const core::mcp::call_ptr& call)
+				{
+					ensure_laid_out();
+					if (!_page || !_page->has_document())
+						return call->finish(core::mcp::tool_result::error("No page is loaded."));
+					const int max_y = std::max(0, _page->content_height() - _page->viewport_height());
+					if (const auto anchor = call->text("anchor"); !anchor.empty())
+					{
+						const auto name = anchor.starts_with('#') ? anchor.substr(1) : anchor;
+						_page->scroll_to_anchor(name);
+					}
+					else if (const auto to = call->text("to"); !to.empty())
+					{
+						_page->scroll_by_reader(to == "bottom" ? max_y : 0);
+					}
+					else if (const auto frac = call->number("fraction"))
+					{
+						_page->scroll_by_reader(static_cast<int>(std::lround(*frac * max_y)));
+					}
+					else if (const auto y = call->number("y"))
+					{
+						_page->scroll_by_reader(static_cast<int>(*y));
+					}
+					else if (const auto delta = call->number("delta"))
+					{
+						_page->scroll_by_reader(_page->scroll_position() + static_cast<int>(*delta));
+					}
+
+					const int pos = _page->scroll_position();
+					const double cur_frac = max_y > 0 ? static_cast<double>(pos) / max_y : 0.0;
+					core::json::writer json;
+					json.object()
+						.integer("scroll_y", pos)
+						.integer("viewport_height", _page->viewport_height())
+						.integer("content_height", _page->content_height())
+						.number("fraction", std::round(cur_frac * 1000.0) / 1000.0)
+						.end_object();
+					call->finish(core::mcp::structured_result(std::format("Scrolled to y={} of {} ({:.0f}%)", pos,
+					                                                      max_y, cur_frac * 100.0),
+					                                          json.str()));
+				};
+				host.add(std::move(t), ui::agent_tier::read, true);
+			}
+
+			{
+				core::mcp::tool t;
+				t.name = "page_find";
+				t.title = "Find text in the page";
+				t.description =
+					"Finds text in the current page, highlights matches, scrolls the current match into view, and "
+					"returns match counts. Pass step='next' or 'previous' to move between matches, or clear=true to "
+					"close the find bar.";
+				t.input_schema =
+					R"json({"type":"object","properties":{"query":{"type":"string","description":"Text to find in the page"},"step":{"type":"string","enum":["next","previous"],"description":"Step to next or previous match"},"clear":{"type":"boolean","description":"Close the find bar and clear highlights"}},"additionalProperties":false})json";
+				t.annotations.read_only = true;
+				t.handler = [this, ensure_laid_out](const core::mcp::call_ptr& call)
+				{
+					ensure_laid_out();
+					if (!_page || !_page->has_document())
+						return call->finish(core::mcp::tool_result::error("No page is loaded."));
+					if (call->flag("clear", false))
+					{
+						close_find();
+					}
+					else
+					{
+						if (call->has("query"))
+						{
+							const auto q = call->text("query");
+							if (!_finding) open_find();
+							if (auto* const box = find_box()) box->text(q);
+							_page->find(q);
+						}
+						if (const auto step = call->text("step"); !step.empty())
+						{
+							find_step(step != "previous");
+						}
+					}
+
+					const auto count = static_cast<int>(_page->matches().size());
+					const auto current = count > 0 && _page->current_match() >= 0 ? _page->current_match() + 1 : 0;
+					core::json::writer json;
+					json.object()
+						.boolean("finding", _finding)
+						.text("query", _page->find_query())
+						.integer("matches", count)
+						.integer("current", current)
+						.end_object();
+					call->finish(core::mcp::structured_result(_finding
+					                                              ? std::format("Find '{}': match {} of {}",
+					                                                            _page->find_query(), current, count)
+					                                              : std::string("Find cleared"),
+					                                          json.str()));
+				};
+				host.add(std::move(t), ui::agent_tier::read, true);
+			}
+
+			{
+				core::mcp::tool t;
+				t.name = "page_inspect";
+				t.title = "Inspect CSS layout stats and box tree";
+				t.description =
+					"Runs libwebvis layout analysis on the current page: reports dimensions, element/text/image "
+					"counts, layout anomalies (overflow, negative boxes, unsized images) and the laid-out box tree "
+					"up to max_depth.";
+				t.input_schema =
+					R"json({"type":"object","properties":{"max_depth":{"type":"integer","minimum":0,"maximum":16,"description":"Box tree depth to dump (0 omits box lines; default 4)"},"max_boxes":{"type":"integer","minimum":1,"maximum":2000,"description":"Maximum box lines to return (default 200)"}},"additionalProperties":false})json";
+				t.annotations.read_only = true;
+				t.annotations.idempotent = true;
+				t.handler = [this, ensure_laid_out](const core::mcp::call_ptr& call)
+				{
+					ensure_laid_out();
+					auto* const d = _page ? _page->doc() : nullptr;
+					if (!d) return call->finish(core::mcp::tool_result::error("No page is loaded."));
+					const int max_depth = static_cast<int>(call->number("max_depth").value_or(4));
+					const size_t max_boxes = static_cast<size_t>(call->number("max_boxes").value_or(200));
+
+					std::vector<std::string> anomalies;
+					const auto stats = d->analyse_layout(&anomalies);
+					const auto boxes = max_depth > 0 ? d->dump_boxes(max_depth) : std::vector<std::string>{};
+
+					core::json::writer json;
+					json.object()
+						.text("url", _current_url)
+						.integer("width", d->width())
+						.integer("height", d->height())
+						.key("stats")
+						.object()
+						.integer("elements", stats.elements)
+						.integer("text_nodes", stats.text_nodes)
+						.integer("images", stats.images)
+						.integer("max_depth", stats.max_depth)
+						.integer("right_edge", stats.right_edge)
+						.integer("overflow_x", stats.overflow_x)
+						.integer("negative_x", stats.negative_x)
+						.integer("zero_area_text", stats.zero_area_text)
+						.integer("unsized_image", stats.unsized_image)
+						.integer("negative_size", stats.negative_size)
+						.integer("hidden_subtrees", stats.hidden_subtrees)
+						.end_object()
+						.key("anomalies")
+						.array();
+					for (const auto& a : anomalies) json.text(a);
+					json.end_array().key("boxes").array();
+					for (size_t i = 0; i < boxes.size() && i < max_boxes; ++i) json.text(boxes[i]);
+					json.end_array().end_object();
+
+					auto text = std::format("Layout {}x{}: {} elements, {} text, {} images, {} anomalies", d->width(),
+					                        d->height(), stats.elements, stats.text_nodes, stats.images,
+					                        anomalies.size());
+					for (size_t i = 0; i < anomalies.size() && i < 20; ++i) text += "\n  ! " + anomalies[i];
+					call->finish(core::mcp::structured_result(std::move(text), json.str()));
+				};
+				host.add(std::move(t), ui::agent_tier::read, true);
+			}
+		}
+
+		void add_agent_tools(ui::agent_host& host)
+		{
+			add_navigation_agent_tools(host);
+			add_content_agent_tools(host);
+			add_interaction_agent_tools(host);
+		}
+
 		// What the window shows, for ui_state and the tools that act: the page and its title, the history either side of
 		// it, the zoom and full screen, and what the find bar looks for.
 		std::string agent_view(core::json::writer& json, size_t /*listed*/) override
 		{
-			const auto address = _address ? _address->text() : std::string{};
+			const auto* const edit = address();
+			const auto address = edit ? edit->text() : std::string{};
 			json.text("url", _current_url);
 			json.text("title", _page_title);
 			if (address != _current_url) json.text("address", address);
@@ -2149,13 +2783,15 @@ namespace
 			json.integer("zoom", zoom_percent());
 			json.boolean("full_screen", _full_screen);
 			json.boolean("finding", _finding);
-			if (_finding) json.text("find", _find_box ? _find_box->text() : std::string{}).text("matches", find_count());
+			if (_finding) json.text("find", find_text()).text("matches", find_count());
+			if (_page)
+				json.integer("scroll_y", _page->scroll_position()).integer("content_height", _page->content_height());
 
-			auto text = std::format("{} at {}", _page_title.empty() ? "A page with no title" : _page_title, _current_url);
+			auto text = std::format("{} at {}", _page_title.empty() ? "A page with no title" : _page_title,
+			                        _current_url);
 			if (zoom_percent() != 100) text += std::format(", zoomed to {}%", zoom_percent());
 			if (_full_screen) text += ", full screen";
-			if (_finding)
-				text += std::format("; finding \"{}\", {}", _find_box ? _find_box->text() : std::string{}, find_count());
+			if (_finding) text += std::format("; finding \"{}\", {}", find_text(), find_count());
 			return text;
 		}
 
@@ -2204,7 +2840,7 @@ namespace
 			shell::final_exit();
 		}
 
-		void tick() override
+		void handle_tick()
 		{
 			_tooltips.tick();
 			if (_eval_url.empty()) return;
@@ -2225,16 +2861,17 @@ namespace
 				                     _eval_pending_resources, _eval_failed_resources, elapsed >= cap));
 				log_eval_state();
 				capture_window();
-				window()->close();
+				window().close();
 			}
 		}
 
 		// What a reader would see of the navigation: where the page is, what the address bar and the title say.
 		void log_eval_state()
 		{
+			const auto* const edit = address();
 			eval_log(std::format("State: url={} address={} title={} scroll={} back={} forward={}", _current_url,
-			                     _address ? _address->text() : std::string(), _page_title,
-			                     _page ? _page->scroll_position() : 0, can_go_back(), can_go_forward()));
+			                     edit ? edit->text() : std::string(), _page_title, _page ? _page->scroll_position() : 0,
+			                     can_go_back(), can_go_forward()));
 		}
 
 		// One step of an --eval: run: "click:<link text>", "back", "forward", "scroll:<y>" or "open:<url>".
@@ -2275,49 +2912,49 @@ namespace
 			return _title_bar && _title_bar->is_caption_area(loc);
 		}
 
-		void command_hover(const ui::command_ptr& c, const core::recti window_bounds) override
+		bool on_event(const ui::frame_event& event) override
 		{
-			_tooltips.hover(frame(), c, window_bounds);
-		}
-
-		void activate(const bool is_active) override
-		{
-			shell::activate(is_active);
-			if (is_active) return;
-			_tooltips.hide();
-			// The suggestions are a window of their own, which is not left over another application
-			if (_address_box && _address_box->active()) _address_box->focus_changed(false);
-		}
-
-		void focus_changed(const bool has_focus, const ui::control_ptr& child) override
-		{
-			shell::focus_changed(has_focus, child);
-			// The suggestions come once something is typed, or Down asks for them; leaving the bar ends them
-			if (has_focus || !_address_box || !_address || child != _address) return;
-			_address_box->focus_changed(false);
-			restore_address();
-		}
-		// The page takes the pointer itself, and of its buttons the left alone. Nothing in the tree offers a
-		// controller, and the element host's hit testing would repaint the window on every move for want of one, so
-		// it is passed over.
-		void on_pointer_move(const platform::pointer_event& e) override
-		{
-			if (_page) _page->pointer_move(e.loc);
-		}
-		void on_pointer_down(const platform::pointer_event& e) override
-		{
-			if (e.button != platform::pointer_button::left) return;
-			frame()->focus();
-			if (_page) _page->pointer_down(e.loc, e.keys);
-		}
-		void on_pointer_up(const platform::pointer_event& e) override
-		{
-			if (e.button != platform::pointer_button::left) return;
-			if (_page) _page->pointer_up(e.loc, e.keys);
-		}
-		void on_pointer_leave(const platform::pointer_event& /*e*/) override
-		{
-			if (_page) _page->pointer_leave();
+			return ui::dispatch_or(
+				event, [this](const ui::frame_event& e) { return shell::on_event(e); },
+				[this](const ui::tick_event&) { handle_tick(); },
+				[this](const ui::command_hover_event& e) { _tooltips.hover(frame(), e.command, e.window_bounds); },
+				[this](const ui::activate_event& e)
+			{
+				shell::on_event(e);
+				if (e.is_active) return;
+				_tooltips.hide();
+				// The suggestions are a window of their own, which is not left over another application
+				if (_address_box && _address_box->active()) _address_box->focus_changed(false);
+			},
+				[this](const ui::focus_changed_event& e)
+			{
+				shell::on_event(e);
+				// The suggestions come once something is typed, or Down asks for them; leaving the bar ends them
+				if (e.has_focus || !_address_box || e.child != address()) return;
+				_address_box->focus_changed(false);
+				restore_address();
+			},
+				// The page takes the pointer itself, and of its buttons the left alone. Nothing in the tree offers a
+				// controller, and the element host's hit testing would repaint the window on every move for want of one,
+				// so it is passed over.
+				[this](const ui::pointer_move_event& e)
+			{
+				if (_page) _page->pointer_move(e.loc);
+			},
+				[this](const ui::pointer_down_event& e)
+			{
+				if (e.button != platform::pointer_button::left) return;
+				frame().focus();
+				if (_page) _page->pointer_down(e.loc, e.keys);
+			},
+				[this](const ui::pointer_up_event& e)
+			{
+				if (e.button != platform::pointer_button::left) return;
+				if (_page) _page->pointer_up(e.loc, e.keys);
+			}, [this](const ui::pointer_leave_event&)
+			{
+				if (_page) _page->pointer_leave();
+			}, [](const ui::drag_leave_event&) {});
 		}
 		platform::drop_effect drag_over(const platform::clipboard_data& data, const platform::key_state,
 		                                const core::pointi) override
@@ -2330,7 +2967,11 @@ namespace
 			open_dropped_files(data);
 			return data.has_drop_files() ? platform::drop_effect::copy : platform::drop_effect::none;
 		}
-		void drag_leave() override {}
+
+	private:
+		// What the HTTP session's workers hand back to the UI thread reaches the browser only while it is there: last,
+		// so it goes first.
+		platform::ui_scope _scope;
 	};
 
 	void register_chrome_icons()
@@ -2400,7 +3041,10 @@ namespace
 				return visited;
 			};
 			std::string opened;
-			provider.open = [&opened](const std::string& text) { opened = text; };
+			provider.open = [&opened](const std::string& text)
+			{
+				opened = text;
+			};
 			ui::completion_query q;
 			q.text = "example.com/a";
 			const auto results = provider.prepare(q)();
@@ -2438,7 +3082,7 @@ namespace
 		// Chrome's menu, as far as Potato goes, behind "..." and Alt+F.
 		t.register_test("Shell: the main menu is Chrome's, as far as Potato goes", [describe_menu]
 		{
-			const auto app = std::make_shared<potato_app>();
+			const auto app = std::make_unique<potato_app>();
 			ui::test::fake_window window(app->make_content(), {1280, 800});
 
 			const auto menu = app->main_menu();
@@ -2477,28 +3121,35 @@ namespace
 			                      placed.menu.right < placed.caption.left,
 			                  "beside the address, clear of the window's buttons");
 			should::EqualTrue(app->menu_command()->icon == icon_index::more, "drawn as \"...\"");
-			should::equal("Settings and more (Alt+F)", app->menu_command()->tooltip_text, "and named as Edge names it");
+			should::equal(platform::alt_activates_menu_bar ? "Settings and more (Alt+F)" : "Settings and more",
+			              app->menu_command()->tooltip_text, "and named as Edge names it");
 
 			window.click(app->menu_bar()->button_bounds(app->menu_command()).center());
 			should::equal(1, static_cast<int>(window.menus.size()), "a press on it drops the menu down");
 			should::equal(describe_menu(app->main_menu()), describe_menu(window.menus.back()), "the main menu");
-			should::EqualTrue(app->key_down(U'F', {.alt = true}), "Alt+F is taken");
-			should::equal(2, static_cast<int>(window.menus.size()), "and drops the menu down from the button");
+			if constexpr (platform::alt_activates_menu_bar)
+			{
+				should::EqualTrue(app->key_down(platform::key::f, {.alt = true}), "Alt+F is taken");
+				should::equal(2, static_cast<int>(window.menus.size()), "and drops the menu down from the button");
+			}
 
 			window.click(app->address()->window_bounds().center());
 			app->address()->select_all();
 			const auto on = app->main_menu()[5]->buttons;
 			should::EqualTrue(app->address()->has_focus() && on[0]->enable && on[1]->enable && on[2]->enable,
 			                  "typing an address, the Edit row cuts, copies and pastes it");
-			should::EqualTrue(app->key_down(U'F', {.alt = true}) && window.menus.size() == 3,
-			                  "and Alt+F still opens the menu");
+			if constexpr (platform::alt_activates_menu_bar)
+			{
+				should::EqualTrue(app->key_down(platform::key::f, {.alt = true}) && window.menus.size() == 3,
+				                  "and Alt+F still opens the menu");
+			}
 		});
 
 		// Page zoom, as Chrome's: Ctrl+Plus, Ctrl+Minus and Ctrl+0, or the Zoom row's buttons, through Chrome's levels;
 		// the page is laid out the zoom times narrower and drawn the zoom times larger.
 		t.register_test("Shell: page zoom", [describe_menu]
 		{
-			const auto app = std::make_shared<potato_app>();
+			const auto app = std::make_unique<potato_app>();
 			ui::test::fake_window window(app->make_content(), {1280, 800});
 			app->page()->load_html("about:zoom", "<p>Zoom</p>");
 			window.layout();
@@ -2509,14 +3160,14 @@ namespace
 			};
 
 			const platform::key_state ctrl{.control = true};
-			should::EqualTrue(app->key_down(platform::keys::OEM_PLUS, ctrl), "Ctrl+Plus is taken");
+			should::EqualTrue(app->key_down(platform::key::equal, ctrl), "Ctrl+Plus is taken");
 			should::equal(110, static_cast<int>(std::lround(app->page()->zoom() * 100)), "and zooms in a level");
 			should::equal("110%", zoom_row()[1]->text, "which the Zoom row shows");
-			should::EqualTrue(app->key_down(platform::keys::OEM_PLUS, {.control = true, .shift = true}),
+			should::EqualTrue(app->key_down(platform::key::equal, {.control = true, .shift = true}),
 			                  "Ctrl+Shift+= is Ctrl+Plus where + is shifted");
 			should::equal(125, static_cast<int>(std::lround(app->page()->zoom() * 100)), "a level more");
-			app->key_down(platform::keys::OEM_MINUS, ctrl);
-			app->key_down(platform::keys::SUBTRACT, ctrl);
+			app->key_down(platform::key::minus, ctrl);
+			app->key_down(platform::key::numpad_subtract, ctrl);
 			should::equal(100, static_cast<int>(std::lround(app->page()->zoom() * 100)), "Ctrl+Minus zooms out");
 
 			for (auto i = 0; i < 5; ++i) zoom_row()[2]->invoke();
@@ -2524,13 +3175,13 @@ namespace
 			window.layout();
 			should::EqualTrue(std::abs(app->page()->layout_width() * 2 - usual) <= 16,
 			                  "and the page is laid out half as wide at 200%");
-			should::EqualTrue(app->key_down(U'0', ctrl), "Ctrl+0");
+			should::EqualTrue(app->key_down(platform::key::d0, ctrl), "Ctrl+0");
 			should::equal(100, static_cast<int>(std::lround(app->page()->zoom() * 100)), "puts it back");
 			zoom_row()[2]->invoke();
 			zoom_row()[1]->invoke();
 			should::equal("100%", zoom_row()[1]->text, "as the zoom shown in the row does");
 
-			for (auto i = 0; i < 20; ++i) app->key_down(platform::keys::OEM_PLUS, ctrl);
+			for (auto i = 0; i < 20; ++i) app->key_down(platform::key::equal, ctrl);
 			const auto row = zoom_row();
 			should::equal("500%", row[1]->text, "Chrome's largest");
 			should::EqualTrue(!row[2]->enable && row[2]->disabled_reason == "The page is as large as it goes",
@@ -2543,13 +3194,13 @@ namespace
 		// closes the bar.
 		t.register_test("Shell: find in page", []
 		{
-			const auto app = std::make_shared<potato_app>();
+			const auto app = std::make_unique<potato_app>();
 			ui::test::fake_window window(app->make_content(), {1280, 800});
 			app->page()->load_html("about:find", "<h1>Potato</h1><p>A potato is a starchy tuber.</p>"
 			                                     "<p>Potatoes are eaten across the world.</p>");
 			window.layout();
 
-			should::EqualTrue(app->key_down(U'F', {.control = true}), "Ctrl+F is taken");
+			should::EqualTrue(app->key_down(platform::key::f, {.control = true}), "Ctrl+F is taken");
 			window.layout();
 			should::EqualTrue(app->finding() && app->find_box()->has_focus(), "and opens the find bar, typed into");
 			window.type("potato");
@@ -2559,13 +3210,13 @@ namespace
 			should::EqualTrue(lit[0].front().y < lit[1].front().y && lit[1].front().y < lit[2].front().y,
 			                  "in the order they are read");
 
-			should::EqualTrue(app->key_down(platform::keys::F3, {}), "F3");
+			should::EqualTrue(app->key_down(platform::key::f3, {}), "F3");
 			should::equal("2/3", app->find_count(), "goes to the next");
-			should::EqualTrue(app->key_down(platform::keys::RETURN, {}), "so does Enter in the bar");
+			should::EqualTrue(app->key_down(platform::key::enter, {}), "so does Enter in the bar");
 			should::equal("3/3", app->find_count(), "to the last");
-			app->key_down(platform::keys::RETURN, {});
+			app->key_down(platform::key::enter, {});
 			should::equal("1/3", app->find_count(), "and round to the first");
-			should::EqualTrue(app->key_down(platform::keys::F3, {.shift = true}), "Shift+F3");
+			should::EqualTrue(app->key_down(platform::key::f3, {.shift = true}), "Shift+F3");
 			should::equal("3/3", app->find_count(), "goes back");
 
 			window.type(" is");
@@ -2574,7 +3225,7 @@ namespace
 			window.type("x");
 			should::equal("0/0", app->find_count(), "and what is not there counts none");
 
-			should::EqualTrue(app->key_down(platform::keys::ESCAPE, {}), "Escape");
+			should::EqualTrue(app->key_down(platform::key::escape, {}), "Escape");
 			window.layout();
 			should::EqualTrue(!app->finding() && app->page()->matches().empty(), "closes the bar and the lights");
 
@@ -2582,7 +3233,7 @@ namespace
 			app->page()->load_html("about:hidden", "<p>A potato.</p><div style=\"position:absolute;width:1px;"
 			                                       "height:1px;overflow:hidden\">potato, for a screen reader</div>");
 			window.layout();
-			app->key_down(U'F', {.control = true});
+			app->key_down(platform::key::f, {.control = true});
 			window.layout();
 			window.type("potato");
 			should::equal("1/1", app->find_count(), "so it is not found");
@@ -2592,9 +3243,9 @@ namespace
 		// gives the page its room, and F11 puts it back.
 		t.register_test("Shell: full screen", []
 		{
-			const auto app = std::make_shared<potato_app>();
+			const auto app = std::make_unique<potato_app>();
 			ui::test::fake_window window(app->make_content(), {1280, 800});
-			should::EqualTrue(app->key_down(platform::keys::F11, {}), "F11 is taken");
+			should::EqualTrue(app->key_down(platform::key::f11, {}), "F11 is taken");
 			should::EqualTrue(app->full_screen() && !app->title_bar()->is_visible(), "and the page fills the screen");
 			should::equal("Exit full screen", app->main_menu()[7]->buttons[3]->text,
 			              "which the Zoom row offers to end");
@@ -2606,7 +3257,7 @@ namespace
 		// the window is idle, to fit the name.
 		t.register_test("Shell: the title bar names the page", []
 		{
-			const auto app = std::make_shared<potato_app>();
+			const auto app = std::make_unique<potato_app>();
 			ui::test::fake_window window(app->make_content(), {1280, 800});
 			app->page()->load_html("about:titled", "<title>A page with a longer title</title><p>Text</p>");
 			window.layout();
@@ -2621,11 +3272,11 @@ namespace
 		// page, under its own address; Back and Forward, dimmed, say why, in a narrow window's compact bar too.
 		t.register_test("Shell: Chrome's keys for the history, reloading and home", []
 		{
-			const auto app = std::make_shared<potato_app>();
+			const auto app = std::make_unique<potato_app>();
 			ui::test::fake_window window(app->make_content(), {560, 400});
 			const auto menu = app->main_menu();
 			menu[menu.size() - 2]->invoke();
-			const auto compact = std::dynamic_pointer_cast<ui::toolbar>(app->title_bar()->arrangement().leading);
+			auto* const compact = app->title_bar()->arrangement().leading.get();
 			const auto back_button = [&compact]
 			{
 				const auto shown = compact ? compact->buttons() : std::vector<ui::toolbar::shown_button>{};
@@ -2635,29 +3286,30 @@ namespace
 			                  "a narrow window's Back is dimmed with nowhere to go back to");
 			should::equal("No page before this one", back_button().command->disabled_reason, "and says why");
 
-			const auto missing =
-				std::string(core::windows_path_semantics ? "C:\\nowhere\\page.html" : "/nowhere/page.html");
+			const auto missing = std::string(core::windows_path_semantics ? "C:\\nowhere\\page.html"
+			                                                              : "/nowhere/page.html");
 			app->address()->text(missing);
 			app->address_box()->typed(missing);
-			app->address_box()->key(platform::keys::RETURN, {});
+			app->address_box()->key(platform::key::enter, {});
 			should::equal(missing, app->address()->text(), "a page that is not there");
 			should::EqualTrue(back_button().enabled, "after which Back is not dimmed");
 
-			should::EqualTrue(app->key_down(platform::keys::LEFT, {.alt = true}), "Alt+Left is taken");
+			should::EqualTrue(app->key_down(platform::key::left, {.alt = true}), "Alt+Left is taken");
 			should::equal("res://test.htm", app->address()->text(), "and goes back");
-			should::EqualTrue(app->key_down(platform::keys::RIGHT, {.alt = true}), "Alt+Right");
+			should::EqualTrue(app->key_down(platform::key::right, {.alt = true}), "Alt+Right");
 			should::equal(missing, app->address()->text(), "goes forward");
-			should::EqualTrue(app->key_down(platform::keys::F5, {}) && app->key_down(U'R', {.control = true}),
+			should::EqualTrue(app->key_down(platform::key::f5, {}) &&
+			                      app->key_down(platform::key::r, {.control = true}),
 			                  "F5 and Ctrl+R are taken");
 			should::equal(missing, app->address()->text(), "reloading the page");
-			should::EqualTrue(app->key_down(platform::keys::BROWSER_HOME, {}), "the keyboard's Home");
+			should::EqualTrue(app->key_down(platform::key::browser_home, {}), "the keyboard's Home");
 			should::equal("res://test.htm", app->address()->text(), "opens the start page, as About Potato does");
 		});
 
 		// An agent's ui_state says what the window shows: the page, its title, the zoom and the find bar.
 		t.register_test("Shell: an agent is told what the window shows", []
 		{
-			const auto app = std::make_shared<potato_app>();
+			const auto app = std::make_unique<potato_app>();
 			ui::test::fake_window window(app->make_content(), {1280, 800});
 			const auto menu = app->main_menu();
 			menu[menu.size() - 2]->invoke();
@@ -2675,7 +3327,7 @@ namespace
 			                      shown.find(R"("zoom":100)") != std::string::npos,
 			                  "the page, its title and its zoom");
 			should::equal("Potato at res://test.htm", said, "and as a sentence");
-			app->key_down(U'F', {.control = true});
+			app->key_down(platform::key::f, {.control = true});
 			window.type("potato");
 			should::EqualTrue(view().first.find(R"("finding":true,"find":"potato")") != std::string::npos,
 			                  "and what the find bar looks for");
@@ -2685,7 +3337,7 @@ namespace
 		// each with what it needs of the session.
 		t.register_test("Shell: an agent's commands are the main menu's", []
 		{
-			const auto app = std::make_shared<potato_app>();
+			const auto app = std::make_unique<potato_app>();
 			ui::test::fake_window window(app->make_content(), {1280, 800});
 			const auto names = [&app]
 			{
@@ -2709,8 +3361,8 @@ namespace
 			              usual, "each row and button, by its words");
 			should::EqualTrue(named("history_back").command != nullptr && named("bookmarks_wikipedia").command,
 			                  "a submenu's rows after its own name");
-			app->key_down(platform::keys::OEM_PLUS, {.control = true});
-			app->key_down(platform::keys::F11, {});
+			app->key_down(platform::key::equal, {.control = true});
+			app->key_down(platform::key::f11, {});
 			should::equal(usual, names(), "the same at 110% and in full screen");
 			named("reset_zoom").command->invoke();
 			should::equal(100, static_cast<int>(std::lround(app->page()->zoom() * 100)), "reset_zoom puts it back");
@@ -2884,8 +3536,7 @@ namespace
 			should::equal(false, is_plain_text("text/html"), "html");
 			should::equal(false, is_plain_text(""), "no type");
 			const auto page = plain_text_page("a <b>c</b>\n\xE9", "text/plain; charset=iso-8859-1");
-			should::EqualTrue(page.find("a &lt;b&gt;c&lt;/b&gt;\n\xC3\xA9") != std::string::npos,
-			                  "escaped, decoded, line break kept");
+			should::EqualTrue(page.contains("a &lt;b&gt;c&lt;/b&gt;\n\xC3\xA9"), "escaped, decoded, line break kept");
 		});
 
 		// Downloads land in %TEMP%; every way a download can end must delete
@@ -2982,7 +3633,9 @@ namespace
 		platform::write_stdout("Potato self-test: running unit tests ...\n");
 		const auto report = run_tests(register_shell_tests);
 		platform::write_stdout(report.text);
-		const auto report_path = platform::temp_file(".tmp");
+		// One report, replaced by each run, rather than a new temp file every time.
+		const auto report_path = platform::temp_folder().combine_file(
+			std::format("{}-self-test.html", core::app_file_stem()));
 		if (const auto out = platform::open_file(report_path, platform::file_open_mode::create))
 		{
 			out->write(reinterpret_cast<const uint8_t*>(report.html.data()), report.html.size());
@@ -3094,7 +3747,7 @@ int main(int argc, char** argv)
 	core::set_app_name("Potato");
 	register_chrome_icons();
 	webvis::set_host(&g_host);
-	auto app = std::make_shared<potato_app>();
+	potato_app app;
 	return platform::run(app, argc, argv);
 }
 
