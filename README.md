@@ -90,9 +90,9 @@ The browser:
 - suggests, in the address bar, the pages visited and then the bookmarks holding what was typed, as it is typed
   or on `Down`; with the page's own address in the bar they usually list only that address.
 
-On Linux, libdesktop's backend resolves no relative address against a page on disk, so such a page shows without
-its stylesheets and pictures unless it names them by full path, and its relative links lead nowhere; web pages
-load in full.
+On Linux and macOS, libdesktop's backend resolves no relative address against a page on disk, so such a page shows
+without its stylesheets and pictures unless it names them by full path, and its relative links lead nowhere; web
+pages load in full.
 
 ## Building
 
