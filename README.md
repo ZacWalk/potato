@@ -2,45 +2,49 @@
 
 [![Build](https://github.com/ZacWalk/potato/actions/workflows/build.yml/badge.svg)](https://github.com/ZacWalk/potato/actions/workflows/build.yml)
 
-A web browser written from scratch in C++23 for Windows, Linux and macOS: HTML and some CSS, no JavaScript. Written to
-learn CSS by implementing it — probably the worst web browser in the world — it is kept working well enough to
-display Wikipedia.
+A C17 sample browser for Windows, Linux and macOS. Potato demonstrates libdesktop's views and agent mode with an
+HTML and CSS engine written from scratch. It can display Wikipedia and local HTML files, but does not run JavaScript
+and is not a replacement for a general-purpose browser.
 
-![Potato showing English Wikipedia's article on the potato, in Wikipedia's Vector 2022 skin](potato.png)
+The desktop build requires a [sibling C17 libdesktop checkout](#building). The standalone engine does not need
+libdesktop.
+
+![Potato's start page in Light appearance](potato.png)
 
 ## What is in the box
 
 A reusable engine and the browser that drives it, with no third-party HTML or CSS library:
 
-- **`src/libwebvis`** — the engine, a standalone static library: an HTML tokenizer and parser that survives
-  real-world markup; a CSS engine with selectors, the cascade, media queries, `@supports`, `calc()`, custom
-  properties and generated content, each element's style computed once and shared; a box tree of its own; block,
-  inline, float, flex, grid and table layout that lays out again only what a restyle changed; and a display list
-  that paint records once and replays. It links nothing platform-specific, not even
-  [libdesktop](https://github.com/ZacWalk/libdesktop): its host hands it a drawing surface, text measurement and
-  resources, so layout needs no window ([the boundary](AGENTS.md#the-libwebvis-boundary)).
-- **`src/potato`** — the browser: the window, history, painting through libdesktop's renderer and loading through
-  its asynchronous HTTP services, under the title bar Diffractor and ImageWalker share, with the symbols of the
-  Fluent UI System Icons it embeds (MIT, from [Microsoft](https://github.com/microsoft/fluentui-system-icons)).
+- **`webvis` (`src/wv.h`)** — a standalone static library on `dd.h` that parses HTML and CSS, lays out pages and
+  records what to paint. The host supplies fonts, drawing and resources; layout needs no window
+  ([design](docs/design.md)).
+- **`potato` (`src/pt_*.c`, `src/pt.h`)** — the browser: the window, views, history, painting through libdesktop's
+  draw lists and loading through its asynchronous HTTP services, with the symbols of the Fluent UI System Icons it
+  embeds (MIT, from [Microsoft](https://github.com/microsoft/fluentui-system-icons)).
 - **MCP** — `-mcp` opens a headless browser session that can navigate, read page text and headings, and follow
   links. Opening web URLs requires the network permission ([MCP setup and tools](docs/mcp.md)).
 
 ## Menu and keys
 
-`...` at the end of the title bar, or `Alt+F` on Windows and Linux, drops down the main menu. On macOS,
-use the system menu bar. The menu is laid out like Chrome's:
+The centred toolbar has navigation buttons to the left of the address field and the `...` menu directly to its
+right. The field shrinks in narrow windows and stops growing in wide ones. Page titles appear in history and in the
+system window title, not in the toolbar.
+
+Open the main menu with `...` or `Alt+F` on Windows and Linux. On macOS the system menu bar also offers these commands:
 
 - **Open file...** (`Ctrl+O`) — a page on disk
 - **History** — Back and Forward, then the pages visited, latest first, by their titles
 - **Bookmarks** — Google, Wikipedia, BBC News, Hacker News, GitHub, Stack Overflow, Reddit and Diffractor, which
   the address bar also suggests
-- **Cut, Copy, Paste** — a row of buttons working the address bar or the find bar, whichever has the keyboard
-- **Zoom out, 100%, Zoom in, Full screen** — a row of buttons: Chrome's zoom levels from 25% to 500%, the zoom
-  as it is (chosen, back to 100%), and the page filling the screen
+- **Edit** — Cut, Copy and Paste working the address bar or the find bar, whichever has the keyboard
+- **Zoom** — Zoom out, current zoom (`100%`, resetting to 100%), Zoom in (Chrome's levels from 25% to 500%), and
+  Full screen
+- **Appearance** — follow **System**, or save a **Light** or **Dark** override for Potato's interface. On macOS,
+  it's also under **Edit**.
 - **Find...** (`Ctrl+F`), **About Potato** (the start page) and **Exit**
 
-Each item shows its symbol and keys; a dimmed one says why when the pointer rests on it. There is no Settings,
-Downloads, New window or More tools: Potato has none of those, and its bookmarks are fixed.
+Commands show their symbols and keys where available; a dimmed one says why when the pointer rests on it. Potato has
+no Downloads, New window or More tools, and its bookmarks are fixed.
 
 A zoomed page is laid out again to fit the window, and one zoom holds for every page. The find bar lights every
 match as it is typed, the current one orange, counts them (`3/17`) and scrolls to the one chosen; it ignores the
@@ -74,6 +78,7 @@ The engine does not support:
 - `vertical-align: sub` and `super`: `<sub>` and `<sup>` sit on the baseline at their smaller size;
 - quirks mode: `<center>` centres text but not a table, and a table inside it keeps the centred text;
 - SVG: an SVG image is a plain frame of its size, and as a CSS background not drawn at all;
+- `background-repeat`: a background image is drawn once, never repeated across its box;
 - masks: an element painted through `mask-image` shows no background at all;
 - video and audio: a `<video>` shows its poster frame.
 
@@ -87,86 +92,97 @@ The browser:
 - has no progress indicator and no Stop button (the keyboard's Browser Stop key cancels a load), and keeps the
   old page on screen until the new one arrives;
 - has no right-click menu on the page;
-- suggests, in the address bar, the pages visited and then the bookmarks holding what was typed, as it is typed
-  or on `Down`; with the page's own address in the bar they usually list only that address.
-
-On Linux and macOS, libdesktop's backend resolves no relative address against a page on disk, so such a page shows
-without its stylesheets and pictures unless it names them by full path, and its relative links lead nowhere; web
-pages load in full.
+- suggests, in the address bar, the pages visited and then the bookmarks whose addresses hold the text typed, as it
+  is typed or on `Down`; with the page's own address in the bar they usually list only that address.
 
 ## Building
 
-On Windows, Visual Studio with the Desktop C++ workload; `dd.ps1` finds
-it and uses its CMake and Ninja:
+Place a C17 [libdesktop](../libdesktop/README.md) checkout at `..\libdesktop` beside Potato before building the
+desktop browser: the commit pinned in `cmake/dd-dependencies.json` lacks libdesktop's C API, so CMake stops without
+the sibling checkout. Use `POTATO_BUILD_APP=OFF` to build the engine alone.
+
+On Windows, Visual Studio with the desktop development workload (`Microsoft.VisualStudio.Workload.NativeDesktop`);
+`dd.ps1` finds it with vswhere and uses its compiler, CMake and Ninja:
 
 ```powershell
 .\dd.ps1 build             # both configurations
-.\dd.ps1 test -L headless  # the offline suite and an agent's session, both configurations, no window
-.\dd.ps1 run               # build Release, then wait for the browser to exit
+.\dd.ps1 test -L headless  # the offline tests and two agent sessions, both configurations, no window
+.\dd.ps1 run               # build Release, then start the browser
 ```
 
-`-L potato` runs the same; neither runs the `network` tests. The self-test
-prints every case and its totals. `ctest --preset debug -L headless -V --no-tests=error` (or `release`) reruns
-the tests without building. The executables, `Exe\potato-64.exe` and `potato-64d.exe` (Debug), are GUI programs,
-so pipe one for PowerShell to wait: `& .\Exe\potato-64.exe --test-offline 2>&1 | Out-Host`.
+`-L potato` runs the same; neither runs the `network` test. The self-test prints each check with PASS or FAIL.
+`ctest --preset debug -L headless -V --no-tests=error` (or `release`) reruns the tests without building. The
+executables, `Exe\potato-64.exe` and `potato-64d.exe` (Debug), are GUI programs, so pipe one for PowerShell to wait:
+`& .\Exe\potato-64.exe --test-offline 2>&1 | Out-Host`.
+
+For an isolated Debug sanitizer run, use `.\dd.ps1 asan -L headless` on Windows or `./dd asan -L headless` on Linux
+and macOS. The `asan`, `linux-asan` and `macos-asan` presets instrument the browser, engine, tests and sibling
+libdesktop with AddressSanitizer (also fatal UBSan with GCC). The sanitizer executable stays in `build/<preset>/exe`
+instead of overwriting a normal Debug build. On Windows, `dd.ps1 asan` checks for the MSVC ASan runtime before
+building; the wrapper and CTest put its compiler directory on the test process's `PATH`.
 
 On Linux (GCC 13+, CMake 3.21+, Ninja and the packages
-[libdesktop's README](https://github.com/ZacWalk/libdesktop#building-and-testing) lists) and macOS (Xcode
-Command Line Tools, CMake and Ninja), build with `./dd` or directly with the presets:
+[libdesktop's README](../libdesktop/README.md#building-and-testing) lists) and macOS (Xcode Command Line Tools, CMake
+and Ninja), build with `./dd` or directly with the presets:
 
 ```bash
 cmake --preset linux-release && cmake --build --preset linux-release   # or linux-debug / macos-release / macos-debug
 ctest --preset linux-release -L headless
-./Exe/potato-64                                                        # potato-64d for Debug
+./Exe/potato-64                                                        # potato-64d for Debug; on macOS, ./dd run
 ```
 
-Its test modes need no display; `--eval:` runs on SDL's offscreen driver, `SDL_VIDEODRIVER=offscreen`. The engine
-alone builds anywhere with a C++23 compiler:
+Off Windows, CTest runs the self-tests and the agent sessions on SDL's offscreen driver, `SDL_VIDEODRIVER=offscreen`
+(`potato-agent` on macOS on `dummy`), which needs no display. Give `--eval:` the same variable where there is none;
+an agent session (`-mcp`) turns to that driver by itself when no display opens. The engine alone builds anywhere with
+a C17 compiler:
 
 ```powershell
 cmake -S . -B build\engine -DPOTATO_BUILD_APP=OFF -DCMAKE_BUILD_TYPE=Release
-cmake --build build\engine
-ctest --test-dir build\engine -L webvis --output-on-failure
+cmake --build build\engine --config Release
+ctest --test-dir build\engine -C Release -L webvis --output-on-failure
 ```
 
-The diagnostic modes write to the console: `.\dd.ps1 layout test-files/bbc-news.html --width:1902 --dump:4`
-lays out a local page with no window, `Exe\potato-64.exe --render:<file-or-url> --png:page.png --width:1280`
-draws one into a PNG, `.\dd.ps1 analyze-wiki-css` extracts Wikipedia's stylesheet variables, and
-`Exe\potato-64.exe -mcp` serves libdesktop's agent mode, the browser out of sight. [AGENTS.md](AGENTS.md#testing)
-describes every mode.
+The diagnostic modes write to the console, so on Windows pipe them:
+`.\Exe\potato-64.exe --layout:test-files\bbc-news.html --width:1902 --dump:4 | Out-Host` lays out a local page with
+no window (`.\dd.ps1 layout test-files\bbc-news.html --width:1902 --dump:4`, or `./dd layout` on Linux and macOS,
+builds Release and runs the same),
+`.\Exe\potato-64.exe --render:<file-or-url> --png:page.png --width:1280 | Out-Host` draws one into a PNG,
+`.\dd.ps1 analyze-wiki-css` fetches Wikipedia's stylesheet variables, and `Exe\potato-64.exe -mcp` serves
+libdesktop's agent mode, the browser out of sight. [docs/design.md](docs/design.md#console-modes) describes the
+console modes, and [docs/mcp.md](docs/mcp.md) the agent session.
 
 ### Icon
 
-`python tools\generate_icon.py` regenerates `src\potato\res\potato.ico`, the coral HTML brackets in nine sizes,
-`src\potato\res\app-icon.icns` (macOS), and `src\potato\res\app-icon.bmp`, the title bar's logo and the window's
-icon on Linux under X11 (Wayland takes it from a desktop launcher, which Potato does not install). `--check`
-verifies without writing; `--output tmp\icon-128.png --size 128` exports a size. It needs only Python 3.9 and
-the vendored `tools\iconlib.py`.
+`python tools\generate_icon.py` regenerates `src\res\potato.ico`, the coral HTML brackets in nine sizes,
+`src\res\app-icon.icns` (macOS), and `src\res\app-icon.bmp`, the title bar's logo and the window's icon on Linux
+under X11 (Wayland takes it from a desktop launcher, which Potato does not install). `--check` verifies without
+writing; `--output tmp\icon-128.png --size 128` exports a size. It needs only Python 3.9 and the vendored
+`tools\iconlib.py`.
 
 ### Screenshot
 
-`potato.png` is taken through the agent mode Potato serves with `-mcp`
-([AGENTS.md](AGENTS.md#-mcp--an-agents-session)), out of sight, with libdesktop beside Potato and the network
-allowed; the client compresses the PNG:
+From the repository root, capture `potato.png` offscreen using the built-in start page and Light appearance.
+No network permission is needed:
 
 ```powershell
 python ..\libdesktop\tools\mcp_client.py --exe Exe\potato-64.exe `
-  --args https://en.wikipedia.org/wiki/Potato --allow network,capture `
-  --size 1280x860 --call wait_until_idle --call screenshot path=potato.png
+  --args res://test.htm --allow write,capture --size 1600x800 --call wait_until_idle `
+  --call run_command command=theme_light --call screenshot path=potato.png
 ```
 
 ## Documentation
 
 - [docs/mcp.md](docs/mcp.md) — registering and driving Potato as an MCP server
-- [docs/architecture.md](docs/architecture.md) — how libwebvis turns a page into pixels, step by step
-- [AGENTS.md](AGENTS.md) — architecture, testing and conventions, for contributors and coding agents
+- [docs/design.md](docs/design.md) — how the engine and the browser fit together, and where the work runs
+- [AGENTS.md](AGENTS.md) — commands, layout, rules and checks, for contributors and coding agents
 
 ## License
 
-[MIT](LICENSE). The browser includes [libdesktop](https://github.com/ZacWalk/libdesktop), licensed under the
+[MIT](LICENSE). The browser includes [libdesktop](../libdesktop/README.md), licensed under the
 Mozilla Public License 2.0: anyone distributing the browser must tell its recipients where to get libdesktop's
-source, with any changes made to it. libwebvis does not link it. `tools/iconlib.py` is vendored from libdesktop
-under the same licence.
+source, with any changes made to it. `webvis` does not link it. `tools/iconlib.py` is vendored from libdesktop
+under the same licence. The embedded Fluent UI System Icons font has its own
+[MIT notice](docs/fluentui-icons-license.txt).
 
 The licence does not cover the saved pages in `test-files/`: the Wikipedia pages are by Wikipedia's contributors
 under CC BY-SA 4.0, with, in the two saved by `tools/save_page.py`, the skin's stylesheets inlined, which are

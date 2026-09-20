@@ -19,7 +19,8 @@ Commands:
   test          Build and run CTest for Debug and Release
   test-debug    Build and run CTest for Debug
   test-release  Build and run CTest for Release
-  run           Build Release and launch potato
+  asan          Build Debug with AddressSanitizer (and UBSan on Linux) and run CTest
+  run           Build Release and launch potato (CPU default; -gpu or -cpu)
   layout        Build Release and run the layout engine on an HTML file
   analyze-wiki-css  Fetch Wikipedia's Vector 2022 :root CSS custom properties
   clean         Remove build directories for this OS
@@ -40,16 +41,36 @@ test_cfg() {
     ctest --preset "$os-$cfg" "$@"
 }
 
+# The Release executable: on macOS it is inside the app bundle.
+app_path() {
+    if [ "$os" = macos ]; then echo "./Exe/potato-64.app/Contents/MacOS/potato-64"; else echo "./Exe/potato-64"; fi
+}
+
+# A layout run names its file, as --layout:<file>, /layout:<file> or --layout <file>; without one potato opens a window.
+names_layout_file() {
+    while [ "$#" -gt 0 ]; do
+        case "$1" in
+            --layout:?*|/layout:?*) return 0 ;;
+            --layout) if [ "$#" -gt 1 ]; then return 0; fi ;;
+        esac
+        shift
+    done
+    return 1
+}
+
 run_layout() {
-    build_cfg release
     if [ "$#" -gt 0 ]; then
         case "$1" in
-            -*) exec "./Exe/potato-64" "$@" ;;
-            *)  file=$1; shift; exec "./Exe/potato-64" "--layout:$file" "$@" ;;
+            -*) ;;
+            *)  file=$1; shift; set -- "--layout:$file" "$@" ;;
         esac
-    else
-        exec "./Exe/potato-64"
     fi
+    if ! names_layout_file "$@"; then
+        echo "Usage: ./dd layout <file.html> [--width:<px>] [--repeat:<n>] [--dump[:<n>]] [--dump-json] [--verbose]" >&2
+        exit 2
+    fi
+    build_cfg release
+    exec "$(app_path)" "$@"
 }
 
 cmd="${1:-}"
@@ -66,10 +87,14 @@ case "$cmd" in
     test)         test_cfg debug "$@" && test_cfg release "$@" ;;
     test-debug)   test_cfg debug "$@" ;;
     test-release) test_cfg release "$@" ;;
-    run)          build_cfg release && exec "./Exe/potato-64" "$@" ;;
+    asan)         test_cfg asan "$@" ;;
+    run)
+        build_cfg release
+        exec "$(app_path)" "$@"
+        ;;
     layout)       run_layout "$@" ;;
     analyze-wiki-css) exec python3 tools/analyze_wiki_css.py "$@" ;;
-    clean)        rm -rf "build/$os-debug" "build/$os-release" ;;
+    clean)        rm -rf "build/$os-debug" "build/$os-release" "build/$os-asan" ;;
     fmt)          find src tests -type f \( -name '*.h' -o -name '*.hpp' -o -name '*.c' -o -name '*.cpp' -o -name '*.mm' \) -print0 2>/dev/null | xargs -0 -r clang-format -i ;;
     *)
         echo "Unknown command: $cmd" >&2
