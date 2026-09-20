@@ -20,10 +20,27 @@ enum
 	/* How often the resource timer sweeps up what posts did not bring. */
 	PT_RESOURCE_SWEEP_MS = 250,
 	PT_TITLE_BAR_HEIGHT = 48,
-	PT_TOOLBAR_MAX_WIDTH = 964, /* Leaves 760 DIP for the address with all navigation buttons visible. */
+	PT_TITLE_PAD = 10,
+	PT_TITLE_GAP = 12,
+	PT_LOGO_WIDTH = 24,
+	PT_CAPTION_BUTTON = 40,
+	PT_CAPTION_GAP = 4,
+	PT_NAV_WIDTH = 32,
+	PT_MENU_WIDTH = 36,
 	PT_TOOLBAR_GAP = 8,
-	PT_COMPACT_THRESHOLD = 680
+	PT_NAV_COST = PT_NAV_WIDTH + PT_TOOLBAR_GAP,
+	PT_TOOLBAR_FIXED = PT_MENU_WIDTH + PT_TOOLBAR_GAP + 4 * PT_NAV_COST,
+	PT_TOOLBAR_MAX_WIDTH = 760 + PT_TOOLBAR_FIXED,
+	PT_ADDRESS_TARGET = 280,
+	PT_FIND_PAD = 8,
+	PT_FIND_GAP = 6,
+	PT_FIND_BUTTON = 30,
+	PT_FIND_COUNT_WIDTH = 64,
+	PT_FIND_EDIT_TARGET = 160
 };
+
+/* First to leave the toolbar, first to appear in the menu. */
+static const uint32_t navigation_overflow[] = {PT_ID_HOME, PT_ID_FORWARD, PT_ID_REFRESH};
 
 /* ---- Command table ------------------------------------------------------------------------------------------ */
 
@@ -181,6 +198,7 @@ static const ui_menu_entry appearance_entries[] = {
 
 static const ui_menu_entry main_menu_entries[] = {
 	{.kind = UI_MENU_COMMAND, .command = PT_CMD_OPEN_FILE},
+	{.kind = UI_MENU_DYNAMIC, .command = PT_SEC_NAVIGATION},
 	{.kind = UI_MENU_SEPARATOR},
 	{.kind = UI_MENU_SUBMENU, .menu = PT_MENU_HISTORY},
 	{.kind = UI_MENU_SUBMENU, .menu = PT_MENU_BOOKMARKS},
@@ -315,17 +333,21 @@ static const ui_def title_def[] = {
      .children = 3,
      .id = PT_ID_CAPTION,
      .height = PT_TITLE_BAR_HEIGHT,
-     .pad_x = 10,
-     .gap = 12,
+     .pad_x = PT_TITLE_PAD,
+     .gap = PT_TITLE_GAP,
      .state = offsetof(pt_title_view, caption),
      .flags = UI_CAPTION | UI_PANEL},
-	{.kind = UI_PICTURE, .id = PT_ID_APP_ICON, .width = 24, .height = 24, .state = offsetof(pt_title_view, app_icon)},
+	{.kind = UI_PICTURE,
+     .id = PT_ID_APP_ICON,
+     .width = PT_LOGO_WIDTH,
+     .height = 24,
+     .state = offsetof(pt_title_view, app_icon)},
 	{.kind = UI_COLUMN, .children = 1, .grow = 1},
 	{.kind = UI_ROW, .children = 3, .width = PT_TOOLBAR_MAX_WIDTH, .gap = PT_TOOLBAR_GAP, .align = UI_ALIGN_CENTRE},
 	{.kind = UI_ROW, .children = 4, .gap = PT_TOOLBAR_GAP},
 	{.kind = UI_BUTTON,
      .id = PT_ID_BACK,
-     .width = 32,
+     .width = PT_NAV_WIDTH,
      .height = 36,
      .state = offsetof(pt_title_view, back),
      .icon = PT_ICON_BACK,
@@ -334,7 +356,7 @@ static const ui_def title_def[] = {
      .flags = UI_NO_FOCUS | UI_TOOLTIP},
 	{.kind = UI_BUTTON,
      .id = PT_ID_FORWARD,
-     .width = 32,
+     .width = PT_NAV_WIDTH,
      .height = 36,
      .state = offsetof(pt_title_view, forward),
      .icon = PT_ICON_FORWARD,
@@ -343,7 +365,7 @@ static const ui_def title_def[] = {
      .flags = UI_NO_FOCUS | UI_TOOLTIP},
 	{.kind = UI_BUTTON,
      .id = PT_ID_REFRESH,
-     .width = 32,
+     .width = PT_NAV_WIDTH,
      .height = 36,
      .state = offsetof(pt_title_view, refresh),
      .icon = PT_ICON_REFRESH,
@@ -352,7 +374,7 @@ static const ui_def title_def[] = {
      .flags = UI_NO_FOCUS | UI_TOOLTIP},
 	{.kind = UI_BUTTON,
      .id = PT_ID_HOME,
-     .width = 32,
+     .width = PT_NAV_WIDTH,
      .height = 36,
      .state = offsetof(pt_title_view, home),
      .icon = PT_ICON_HOME,
@@ -371,7 +393,7 @@ static const ui_def title_def[] = {
      .style = UI_EDIT_PATH},
 	{.kind = UI_BUTTON,
      .id = PT_ID_MENU_BTN,
-     .width = 36,
+     .width = PT_MENU_WIDTH,
      .height = 36,
      .state = offsetof(pt_title_view, menu_btn),
      .text = DD_STR("Settings and more"),
@@ -382,11 +404,11 @@ static const ui_def title_def[] = {
 	{.kind = UI_ROW,
      .children = 3,
      .id = PT_ID_WINDOW_BUTTONS,
-     .gap = 4,
+     .gap = PT_CAPTION_GAP,
      .state = offsetof(pt_title_view, window_buttons)},
 	{.kind = UI_BUTTON,
      .id = PT_ID_MINIMISE,
-     .width = 40,
+     .width = PT_CAPTION_BUTTON,
      .height = 36,
      .state = offsetof(pt_title_view, minimise),
      .icon = PT_ICON_MINIMISE,
@@ -395,7 +417,7 @@ static const ui_def title_def[] = {
      .flags = UI_NO_FOCUS},
 	{.kind = UI_BUTTON,
      .id = PT_ID_MAXIMISE,
-     .width = 40,
+     .width = PT_CAPTION_BUTTON,
      .height = 36,
      .state = offsetof(pt_title_view, maximise),
      .buffer = offsetof(pt_title_view, maximise_label),
@@ -407,7 +429,7 @@ static const ui_def title_def[] = {
      .flags = UI_NO_FOCUS | UI_TOOLTIP},
 	{.kind = UI_BUTTON,
      .id = PT_ID_CAPTION_CLOSE,
-     .width = 40,
+     .width = PT_CAPTION_BUTTON,
      .height = 36,
      .state = offsetof(pt_title_view, caption_close),
      .icon = PT_ICON_CLOSE,
@@ -418,17 +440,18 @@ static const ui_def title_def[] = {
 
 static const ui_def find_def[] = {
 	{.kind = UI_ROW,
-     .children = 5,
+     .children = 6,
      .id = PT_ID_FIND_BAR,
-     .pad_x = 8,
+     .pad_x = PT_FIND_PAD,
      .pad_y = 4,
-     .gap = 6,
-     .align = UI_ALIGN_CENTRE | UI_JUSTIFY_END,
+     .gap = PT_FIND_GAP,
      .state = offsetof(pt_find_view, root),
      .flags = UI_PANEL},
+	{.kind = UI_COLUMN, .children = 1, .grow = 1},
 	{.kind = UI_EDIT,
      .id = PT_ID_FIND_EDIT,
      .width = 280,
+     .align = UI_ALIGN_END,
      .state = offsetof(pt_find_view, edit),
      .buffer = offsetof(pt_find_view, find_buf),
      .capacity = sizeof(((pt_find_view*)0)->find_buf),
@@ -438,13 +461,20 @@ static const ui_def find_def[] = {
      .style = UI_EDIT_SEARCH},
 	{.kind = UI_LABEL,
      .id = PT_ID_FIND_COUNT,
-     .width = 64,
+     .width = PT_FIND_COUNT_WIDTH,
      .state = offsetof(pt_find_view, count),
      .buffer = offsetof(pt_find_view, count_buf),
      .capacity = sizeof(((pt_find_view*)0)->count_buf)},
+	{.kind = UI_LABEL,
+     .id = PT_ID_FIND_TOTAL,
+     .width = 36,
+     .state = offsetof(pt_find_view, total),
+     .buffer = offsetof(pt_find_view, total_buf),
+     .capacity = sizeof(((pt_find_view*)0)->total_buf),
+     .flags = UI_HIDDEN},
 	{.kind = UI_BUTTON,
      .id = PT_ID_FIND_PREV,
-     .width = 30,
+     .width = PT_FIND_BUTTON,
      .height = 30,
      .state = offsetof(pt_find_view, prev),
      .icon = PT_ICON_PREVIOUS,
@@ -453,7 +483,7 @@ static const ui_def find_def[] = {
      .flags = UI_NO_FOCUS | UI_TOOLTIP},
 	{.kind = UI_BUTTON,
      .id = PT_ID_FIND_NEXT,
-     .width = 30,
+     .width = PT_FIND_BUTTON,
      .height = 30,
      .state = offsetof(pt_find_view, next),
      .icon = PT_ICON_NEXT,
@@ -462,7 +492,7 @@ static const ui_def find_def[] = {
      .flags = UI_NO_FOCUS | UI_TOOLTIP},
 	{.kind = UI_BUTTON,
      .id = PT_ID_FIND_CLOSE,
-     .width = 30,
+     .width = PT_FIND_BUTTON,
      .height = 30,
      .state = offsetof(pt_find_view, close),
      .icon = PT_ICON_CLOSE,
@@ -483,6 +513,31 @@ static const ui_def page_def[] = {
 };
 
 /* ---- Dynamic menu sections and queries ---------------------------------------------------------------------- */
+
+static uint32_t answer_navigation_menu(ui_view* view, ui_reply* reply)
+{
+	for (size_t i = 0; i < sizeof navigation_overflow / sizeof navigation_overflow[0]; ++i)
+	{
+		const uint32_t id = navigation_overflow[i];
+		const ui_control* control = ui_state(view, id);
+		if ((control->flags & UI_HIDDEN) == 0)
+		{
+			continue;
+		}
+		const ui_command* cmd = ui_app_command(pt_tables(), ui_def_find(view, id)->command);
+		const uint8_t state = ui_app_command_state(pt_tables(), cmd->id);
+		uint8_t keys[32];
+		const ui_choice choice = {
+			.text = cmd->text,
+			.detail = ui_command_keys_text(cmd, dd_slice_u8_make(keys, sizeof keys)),
+			.command = cmd->id,
+			.icon = cmd->icon,
+			.flags = (state & UI_COMMAND_DISABLED) != 0 ? UI_CHOICE_DISABLED : 0,
+		};
+		(void)ui_reply_choice(reply, &choice);
+	}
+	return UI_ANSWERED;
+}
 
 static uint32_t answer_history_menu(pt_app_state* a, ui_reply* reply)
 {
@@ -704,10 +759,16 @@ static uint32_t title_heard(void* ctx, ui_view* view, const ui_event* e, ui_repl
 	case UI_EV_RESIZED:
 	{
 		sync_caption_button(&a->title_view);
-		const bool wide = e->in.size.width >= (float)PT_COMPACT_THRESHOLD;
-		ui_show(view, PT_ID_FORWARD, wide);
-		ui_show(view, PT_ID_REFRESH, wide);
-		ui_show(view, PT_ID_HOME, wide);
+		int32_t needed = 2 * PT_TITLE_PAD + PT_LOGO_WIDTH + PT_TITLE_GAP + PT_TOOLBAR_FIXED + PT_ADDRESS_TARGET;
+		if ((a->title_view.window_buttons.control.flags & UI_HIDDEN) == 0)
+		{
+			needed += PT_TITLE_GAP + 3 * PT_CAPTION_BUTTON + 2 * PT_CAPTION_GAP;
+		}
+		for (size_t i = 0; i < sizeof navigation_overflow / sizeof navigation_overflow[0]; ++i)
+		{
+			ui_show(view, navigation_overflow[i], e->in.size.width >= (float)needed);
+			needed -= PT_NAV_COST;
+		}
 		return UI_DONE;
 	}
 
@@ -751,6 +812,10 @@ static uint32_t title_heard(void* ctx, ui_view* view, const ui_event* e, ui_repl
 		return UI_DEFAULT;
 
 	case UI_Q_MENU:
+		if (e->in.value == PT_SEC_NAVIGATION)
+		{
+			return answer_navigation_menu(view, reply);
+		}
 		if (e->in.value == PT_SEC_HISTORY_PAGES)
 		{
 			return answer_history_menu(a, reply);
@@ -840,9 +905,18 @@ static uint32_t title_heard(void* ctx, ui_view* view, const ui_event* e, ui_repl
 static uint32_t find_heard(void* ctx, ui_view* view, const ui_event* e, ui_reply* reply)
 {
 	pt_app_state* a = (pt_app_state*)ctx;
-	(void)view;
 	switch ((ui_event_type)e->type)
 	{
+	case UI_EV_RESIZED:
+	{
+		const float needed = 2 * PT_FIND_PAD + 4 * PT_FIND_GAP + 3 * PT_FIND_BUTTON + PT_FIND_COUNT_WIDTH +
+		                     PT_FIND_EDIT_TARGET;
+		const bool compact = e->in.size.width < needed;
+		ui_show(view, PT_ID_FIND_COUNT, !compact);
+		ui_show(view, PT_ID_FIND_TOTAL, compact);
+		return UI_DONE;
+	}
+
 	case UI_EV_COMMAND:
 		if (pt_run_command(e->id, e->item))
 		{
@@ -920,7 +994,6 @@ static uint32_t find_heard(void* ctx, ui_view* view, const ui_event* e, ui_reply
 	case UI_EV_STEP:
 	case UI_EV_OPENED:
 	case UI_EV_CLOSED:
-	case UI_EV_RESIZED:
 	case UI_EV_THEME:
 	case UI_EV_SCALE:
 	case UI_EV_POSTED:
