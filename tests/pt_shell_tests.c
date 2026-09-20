@@ -1070,6 +1070,28 @@ static void test_data_image_offline(dd_test* t)
 	DD_EXPECT(t, r2.ok && r2.image != NULL && r2.dimensions.width == 40 && r2.dimensions.height == 20);
 	pt_release_image(r2.image);
 
+	/* Sizes no int holds, infinite or derived through a degenerate viewBox, are clamped, never cast first. */
+	static const char* const huge_svgs[] = {
+		"data:image/svg+xml,%3Csvg width='1e300' height='5e9'/%3E",
+		"data:image/svg+xml,%3Csvg width='1e999' height='1e999'/%3E",
+		"data:image/svg+xml,%3Csvg height='1e300' viewBox='0 0 1e300 1e-300'/%3E",
+		"data:image/svg+xml,%3Csvg viewBox='0 0 1e999 1e999'/%3E",
+	};
+	for (size_t i = 0; i < sizeof huge_svgs / sizeof huge_svgs[0]; ++i)
+	{
+		const pt_data_result r = pt_read_data_url(WV_RESOURCE_IMAGE, dd_string_cstr(huge_svgs[i]), &arena);
+		DD_EXPECT(t, r.ok && r.image != NULL);
+		DD_EXPECT(t, r.dimensions.width >= 1 && r.dimensions.width <= 2048);
+		DD_EXPECT(t, r.dimensions.height >= 1 && r.dimensions.height <= 2048);
+		pt_release_image(r.image);
+	}
+	const pt_data_result r_big = pt_read_data_url(WV_RESOURCE_IMAGE,
+	                                              (dd_string)DD_STR(
+													  "data:image/svg+xml,%3Csvg width='1e300' height='5e9'/%3E"),
+	                                              &arena);
+	DD_EXPECT(t, r_big.ok && r_big.dimensions.width == 2048 && r_big.dimensions.height == 2048);
+	pt_release_image(r_big.image);
+
 	const pt_data_result r3 = pt_read_data_url(WV_RESOURCE_IMAGE, (dd_string)DD_STR("data:image/png;base64,a"), &arena);
 	DD_EXPECT(t, !r3.ok);
 	pt_release_image(r3.image);
@@ -1113,12 +1135,35 @@ static void test_text_measurement_counts_spaces(dd_test* t)
 	pt_app_fini();
 }
 
+static void test_remote_file_paths(dd_test* t)
+{
+	DD_EXPECT(t, pt_is_remote_file_path((dd_string)DD_STR("file://server/share/a.html")));
+	DD_EXPECT(t, !pt_is_remote_file_path((dd_string)DD_STR("file://localhost/tmp/a.html")));
+	DD_EXPECT(t, !pt_is_remote_file_path((dd_string)DD_STR("file:///tmp/a.html")));
+	DD_EXPECT(t, !pt_is_remote_file_path((dd_string)DD_STR("a.html")));
+	const bool windows = pt_windows_path_semantics();
+	DD_EXPECT(t, pt_is_remote_file_path((dd_string)DD_STR("\\\\server\\share\\a.html")) == windows);
+	DD_EXPECT(t, pt_is_remote_file_path((dd_string)DD_STR("//server/share/a.html")) == windows);
+	DD_EXPECT(t, pt_is_remote_file_path((dd_string)DD_STR("\\\\?\\UNC\\server\\share\\a.html")) == windows);
+	DD_EXPECT(t, pt_is_remote_file_path((dd_string)DD_STR("\\??\\UNC\\server\\share\\a.html")) == windows);
+	DD_EXPECT(t, pt_is_remote_file_path((dd_string)DD_STR("file:////server/share/a.html")) == windows);
+	DD_EXPECT(t, pt_is_remote_file_path((dd_string)DD_STR("file:///%5C%5Cserver/share/a.html")) == windows);
+	DD_EXPECT(t, !pt_is_remote_file_path((dd_string)DD_STR("C:\\pages\\a.html")));
+	DD_EXPECT(t, !pt_is_remote_file_path((dd_string)DD_STR("\\\\?\\C:\\pages\\a.html")));
+	DD_EXPECT(t, !pt_is_remote_file_path((dd_string)DD_STR("file:///C:/pages/a.html")));
+}
+
 static void test_plain_text_not_parsed(dd_test* t)
 {
 	DD_EXPECT(t, pt_is_plain_text((dd_string)DD_STR("text/plain; charset=utf-8")));
 	DD_EXPECT(t, pt_is_plain_text((dd_string)DD_STR(" Text/Plain ")));
 	DD_EXPECT(t, !pt_is_plain_text((dd_string)DD_STR("text/html")));
 	DD_EXPECT(t, !pt_is_plain_text((dd_string)DD_STR("")));
+	DD_EXPECT(t, pt_is_plain_text((dd_string)DD_STR("text/plain\t;charset=utf-8")));
+	DD_EXPECT(t, pt_is_plain_text((dd_string)DD_STR("\ttext/plain")));
+	DD_EXPECT(t, pt_is_plain_text((dd_string)DD_STR("\r\n text/plain\t")));
+	DD_EXPECT(t, pt_is_text_file_path((dd_string)DD_STR("notes.TXT")));
+	DD_EXPECT(t, !pt_is_text_file_path((dd_string)DD_STR("notes.html")));
 
 	pt_app_init(t->alloc);
 	dd_arena arena;
@@ -2057,6 +2102,276 @@ static void test_a_decode_for_a_replaced_document_reaches_nothing(dd_test* t)
 	t->tally.lock_ctx = NULL;
 }
 
+static void test_long_address_is_refused_at_entry(dd_test* t)
+{
+	pt_test_ui u;
+	if (!DD_EXPECT(t, tui_begin(&u, t, 1280, 800)))
+	{
+		tui_end(&u);
+		return;
+	}
+	pt_navigate((dd_string)DD_STR("res://test.htm"), false);
+	tui_frame(&u);
+	pt_app_state* a = pt_app();
+	const size_t before = a->history_count;
+	char long_url[PT_URL_CAP];
+	memcpy(long_url, "https://example.test/", 21);
+	memset(long_url + 21, 'a', PT_URL_CAP - 21);
+	DD_EXPECT(t, !pt_navigate(dd_string_make((const uint8_t*)long_url, PT_URL_CAP), false));
+	DD_EXPECT_EQ_U64(t, before, a->history_count);
+	DD_EXPECT_STR(t, "res://test.htm", dd_string_cstr(a->current_url));
+	DD_EXPECT(t, !a->page_loading && a->page.doc != NULL);
+	tui_end(&u);
+}
+
+/* A history entry's address is copied before the history moves: a target that is the forward entry, which the
+   navigation drops and then reuses, and the oldest entry at the cap, which is shifted out while it is the target. */
+static void test_history_navigation_copies_its_target(dd_test* t)
+{
+	pt_test_ui u;
+	if (!DD_EXPECT(t, tui_begin(&u, t, 1280, 800)))
+	{
+		tui_end(&u);
+		return;
+	}
+	pt_app_state* a = pt_app();
+	char url[PT_URL_CAP];
+	for (size_t i = 0; i < PT_HISTORY_CAP; ++i)
+	{
+		(void)snprintf(url, sizeof url, "about:h%zu", i);
+		(void)pt_navigate(dd_string_cstr(url), false);
+	}
+	DD_EXPECT_EQ_U64(t, PT_HISTORY_CAP, a->history_count);
+	pt_go_back();
+	(void)pt_navigate(dd_string_cstr(a->history[a->history_count - 1].url), false);
+	DD_EXPECT_EQ_U64(t, PT_HISTORY_CAP, a->history_count);
+	DD_EXPECT_EQ_U64(t, PT_HISTORY_CAP - 1, a->history_pos);
+	DD_EXPECT_STR(t, "about:h255", dd_string_cstr(a->history[a->history_pos].url));
+	DD_EXPECT_STR(t, "about:h254", dd_string_cstr(a->history[a->history_pos - 1].url));
+
+	(void)pt_navigate(dd_string_cstr(a->history[0].url), false);
+	DD_EXPECT_EQ_U64(t, PT_HISTORY_CAP, a->history_count);
+	DD_EXPECT_STR(t, "about:h0", dd_string_cstr(a->history[a->history_pos].url));
+	DD_EXPECT_STR(t, "about:h255", dd_string_cstr(a->history[a->history_pos - 1].url));
+	tui_end(&u);
+}
+
+static void fetch_fails(void* ctx, dd_string url, const web_async_callbacks* callbacks)
+{
+	(void)ctx;
+	(void)url;
+	callbacks->error(callbacks->ctx, (dd_string)DD_STR("Connection refused"));
+}
+
+/* A load that fails still makes its address the current one, so Back and Forward go to the pages on either side. */
+static void test_back_after_a_failed_load_loads_the_page_before(dd_test* t)
+{
+	pt_test_ui u;
+	if (!DD_EXPECT(t, tui_begin(&u, t, 1280, 800)))
+	{
+		tui_end(&u);
+		return;
+	}
+	pt_app_state* a = pt_app();
+	pt_navigate((dd_string)DD_STR("res://test.htm"), false);
+	tui_frame(&u);
+	pt_set_page_fetch_for_test(fetch_fails, NULL);
+	pt_navigate((dd_string)DD_STR("https://example.test/fail"), false);
+	pt_set_page_fetch_for_test(NULL, NULL);
+	DD_EXPECT(t, a->page_loading);
+	tui_sweep(&u);
+	DD_EXPECT(t, !a->page_loading);
+	DD_EXPECT_STR(t, "https://example.test/fail", dd_string_cstr(a->current_url));
+	DD_EXPECT(t, page_shows(t, (dd_string)DD_STR("Connection refused")));
+
+	pt_go_back();
+	DD_EXPECT_STR(t, "res://test.htm", dd_string_cstr(a->current_url));
+	DD_EXPECT(t,
+	          a->page.doc != NULL && dd_string_eq(wv_document_url(a->page.doc), (dd_string)DD_STR("res://test.htm")));
+
+	pt_set_page_fetch_for_test(fetch_fails, NULL);
+	pt_go_forward();
+	pt_set_page_fetch_for_test(NULL, NULL);
+	tui_sweep(&u);
+	DD_EXPECT_STR(t, "https://example.test/fail", dd_string_cstr(a->current_url));
+	tui_end(&u);
+}
+
+static char g_long_landed[PT_URL_CAP + 64];
+
+static void fetch_redirect_to(void* ctx, dd_string url, const web_async_callbacks* callbacks)
+{
+	(void)url;
+	const pt_fake_page* page = (const pt_fake_page*)ctx;
+	callbacks->url(callbacks->ctx, dd_string_cstr(g_long_landed));
+	callbacks->headers(callbacks->ctx, page->status, page->content_type, page->body.len, dd_string_make(NULL, 0));
+	callbacks->data(callbacks->ctx, page->body);
+	callbacks->complete(callbacks->ctx);
+}
+
+/* A redirect is one canonical address, kept whole: one past the limit fails the load as its address asked for, and one
+   within it is what the page and its history entry hold. */
+static void test_redirects_keep_one_whole_address(dd_test* t)
+{
+	pt_test_ui u;
+	if (!DD_EXPECT(t, tui_begin(&u, t, 1280, 800)))
+	{
+		tui_end(&u);
+		return;
+	}
+	pt_app_state* a = pt_app();
+	pt_navigate((dd_string)DD_STR("res://test.htm"), false);
+	tui_frame(&u);
+
+	memcpy(g_long_landed, "https://example.test/", 21);
+	memset(g_long_landed + 21, 'b', sizeof g_long_landed - 22);
+	g_long_landed[sizeof g_long_landed - 1] = 0;
+	pt_fake_page page = {200, (dd_string)DD_STR("text/html"), dd_view_u8_make((const uint8_t*)"<p>Moved</p>", 12)};
+	pt_set_page_fetch_for_test(fetch_redirect_to, &page);
+	pt_navigate((dd_string)DD_STR("https://example.test/start"), false);
+	pt_set_page_fetch_for_test(NULL, NULL);
+	tui_sweep(&u);
+	DD_EXPECT(t, !a->page_loading);
+	DD_EXPECT_STR(t, "https://example.test/start", dd_string_cstr(a->current_url));
+	DD_EXPECT_STR(t, "https://example.test/start", dd_string_cstr(a->history[a->history_pos].url));
+	DD_EXPECT(t, page_shows(t, (dd_string)DD_STR("too long")));
+	DD_EXPECT(t, !page_shows(t, (dd_string)DD_STR("Moved")));
+
+	(void)snprintf(g_long_landed, sizeof g_long_landed, "%s", "https://example.test/moved");
+	pt_set_page_fetch_for_test(fetch_redirect_to, &page);
+	pt_navigate((dd_string)DD_STR("https://example.test/old"), false);
+	pt_set_page_fetch_for_test(NULL, NULL);
+	tui_sweep(&u);
+	DD_EXPECT_STR(t, "https://example.test/moved", dd_string_cstr(a->current_url));
+	DD_EXPECT_STR(t, "https://example.test/moved", dd_string_cstr(a->history[a->history_pos].url));
+	DD_EXPECT(t, page_shows(t, (dd_string)DD_STR("Moved")));
+	tui_end(&u);
+}
+
+/* The file URL of an already percent-encoded name in the folder: the folder's path with forward slashes. */
+static dd_string test_folder_url(const pt_test_folder* f, const char* encoded, char* buf, size_t cap)
+{
+	const int n = snprintf(buf, cap, "file://%s%.*s/%s", pt_windows_path_semantics() ? "/" : "", (int)f->len, f->path,
+	                       encoded);
+	if (n <= 0 || (size_t)n >= cap)
+	{
+		return dd_string_make(NULL, 0);
+	}
+	for (char* c = buf; c < buf + n; ++c)
+	{
+		if (*c == '\\')
+		{
+			*c = '/';
+		}
+	}
+	return dd_string_make((const uint8_t*)buf, (size_t)n);
+}
+
+/* A local file's '#' is a name's, not a fragment, when it is written %23; the fragment is what follows a literal '#'.
+   The page's stylesheet names its file the same way, and loads. */
+static void test_encoded_hash_file_and_stylesheet_load(dd_test* t)
+{
+	static const char* const names[] = {"a#b.html", "a#b.css"};
+	pt_test_ui u;
+	if (!DD_EXPECT(t, tui_begin(&u, t, 1280, 800)))
+	{
+		tui_end(&u);
+		return;
+	}
+	pt_test_folder folder;
+	if (!DD_EXPECT(t, test_folder_make(&folder)))
+	{
+		tui_end(&u);
+		return;
+	}
+	const bool written = test_folder_write(&folder, "a#b.css", "p { color: red }") &&
+	                     test_folder_write(&folder, "a#b.html",
+	                                       "<html><head><link rel=\"stylesheet\" href=\"a%23b.css\"></head>"
+	                                       "<body><p id=\"sec\">Encoded</p></body></html>");
+	char url[PT_URL_CAP];
+	char page_url[PT_URL_CAP + 8];
+	const dd_string file = test_folder_url(&folder, "a%23b.html", url, sizeof url);
+	if (DD_EXPECT(t, written && file.len != 0))
+	{
+		(void)snprintf(page_url, sizeof page_url, "%.*s#sec", (int)file.len, (const char*)file.p);
+		pt_app_state* a = pt_app();
+		pt_navigate(dd_string_cstr(page_url), false);
+		tui_frame(&u);
+		/* The page asks for its stylesheet, which is found under its name with a '#' in it, and nothing fails. */
+		DD_EXPECT_EQ_I64(t, 1, a->eval.pending_resources);
+		pt_host_drain_headless();
+		DD_EXPECT_EQ_I64(t, 0, a->eval.pending_resources);
+		DD_EXPECT_EQ_I64(t, 0, a->eval.failed_resources);
+		DD_EXPECT_STR(t, "sec", dd_string_cstr(a->page.anchor));
+		DD_EXPECT(t, page_shows(t, (dd_string)DD_STR("Encoded")));
+		DD_EXPECT_STR(t, page_url, dd_string_cstr(a->current_url));
+	}
+	test_folder_remove(&folder, names, sizeof names / sizeof names[0]);
+	tui_end(&u);
+}
+
+/* A web page reads no local file: a stylesheet it names by a file URL fails, and what the page shows is unstyled. */
+static void test_web_page_reads_no_local_stylesheet(dd_test* t)
+{
+	static const char* const names[] = {"secret.css"};
+	pt_test_ui u;
+	if (!DD_EXPECT(t, tui_begin(&u, t, 1280, 800)))
+	{
+		tui_end(&u);
+		return;
+	}
+	pt_test_folder folder;
+	if (!DD_EXPECT(t, test_folder_make(&folder)))
+	{
+		tui_end(&u);
+		return;
+	}
+	char css_url[PT_URL_CAP];
+	const dd_string css = test_folder_url(&folder, "secret.css", css_url, sizeof css_url);
+	char html[PT_URL_CAP + 128];
+	if (DD_EXPECT(t, test_folder_write(&folder, "secret.css", "p { display: none }") && css.len != 0))
+	{
+		const int n = snprintf(html, sizeof html, "<link rel=\"stylesheet\" href=\"%s\"><p>Visible</p>", css_url);
+		pt_fake_page page = {200, (dd_string)DD_STR("text/html"), dd_view_u8_make((const uint8_t*)html, (size_t)n)};
+		pt_app_state* a = pt_app();
+		pt_set_page_fetch_for_test(fake_fetch, &page);
+		pt_navigate((dd_string)DD_STR("https://example.test/page"), false);
+		pt_set_page_fetch_for_test(NULL, NULL);
+		tui_sweep(&u);
+		tui_frame(&u);
+		DD_EXPECT_EQ_I64(t, 1, a->eval.pending_resources);
+		pt_host_drain_headless();
+		DD_EXPECT_EQ_I64(t, 1, a->eval.failed_resources);
+		DD_EXPECT(t, page_shows(t, (dd_string)DD_STR("Visible")));
+	}
+	test_folder_remove(&folder, names, sizeof names / sizeof names[0]);
+	tui_end(&u);
+}
+
+/* Local paths resolve once: a %23 is a '#' in the name, a %2523 is a literal "%23", and a reference's path decodes
+   against its base's folder. A local address that holds a '#' is written as a file URL, so its delimiters stay its
+   own. */
+static void test_local_urls_decode_once(dd_test* t)
+{
+	dd_arena arena;
+	dd_arena_init_growable(&arena, t->alloc, 4096);
+	const bool windows = pt_windows_path_semantics();
+	const dd_string base = windows ? (dd_string)DD_STR("C:\\d\\page.html") : (dd_string)DD_STR("/d/page.html");
+	DD_EXPECT_STR(t, windows ? "C:\\d\\x%23y.html" : "/d/x%23y.html",
+	              pt_resolve_url((dd_string)DD_STR(""),
+	                             dd_string_cstr(windows ? "file:///C:/d/x%2523y.html" : "file:///d/x%2523y.html"),
+	                             &arena));
+	DD_EXPECT_STR(t, windows ? "file:///C:/d/a%23b.html#frag" : "file:///d/a%23b.html#frag",
+	              pt_resolve_url((dd_string)DD_STR(""),
+	                             dd_string_cstr(windows ? "file:///C:/d/a%23b.html#frag" : "file:///d/a%23b.html#frag"),
+	                             &arena));
+	DD_EXPECT_STR(t, windows ? "file:///C:/d/a%23b.png" : "file:///d/a%23b.png",
+	              pt_resolve_url(base, (dd_string)DD_STR("a%23b.png"), &arena));
+	DD_EXPECT_STR(t, windows ? "C:\\d\\x y.png" : "/d/x y.png",
+	              pt_resolve_url(base, (dd_string)DD_STR("x%20y.png"), &arena));
+	dd_arena_free(&arena);
+}
+
 static const dd_test_case pt_shell_cases[] = {
 	{"has_scheme", test_has_scheme},
 	{"same_document", test_same_document},
@@ -2082,6 +2397,7 @@ static const dd_test_case pt_shell_cases[] = {
 	{"cmdline_paths_preserve_backslashes", test_cmdline_paths_preserve_backslashes},
 	{"text_measurement_counts_spaces", test_text_measurement_counts_spaces},
 	{"plain_text_not_parsed", test_plain_text_not_parsed},
+	{"remote_file_paths", test_remote_file_paths},
 	{"scratch_file_refcount", test_scratch_file_refcount},
 	{"scratch_file_discard", test_scratch_file_discard},
 	{"stopped_navigation_drops_its_queued_outcome", test_stopped_navigation_drops_its_queued_outcome},
@@ -2101,6 +2417,13 @@ static const dd_test_case pt_shell_cases[] = {
 	{"a_rendered_file_loads_its_stylesheet_and_what_that_names",
      test_a_rendered_file_loads_its_stylesheet_and_what_that_names},
 	{"a_decode_for_a_replaced_document_reaches_nothing", test_a_decode_for_a_replaced_document_reaches_nothing},
+	{"long_address_is_refused_at_entry", test_long_address_is_refused_at_entry},
+	{"history_navigation_copies_its_target", test_history_navigation_copies_its_target},
+	{"back_after_a_failed_load_loads_the_page_before", test_back_after_a_failed_load_loads_the_page_before},
+	{"redirects_keep_one_whole_address", test_redirects_keep_one_whole_address},
+	{"encoded_hash_file_and_stylesheet_load", test_encoded_hash_file_and_stylesheet_load},
+	{"web_page_reads_no_local_stylesheet", test_web_page_reads_no_local_stylesheet},
+	{"local_urls_decode_once", test_local_urls_decode_once},
 };
 
 const dd_test_suite pt_shell_suite = {

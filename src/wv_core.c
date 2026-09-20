@@ -543,8 +543,12 @@ size_t wv_find_last_of(const char* s, char c)
 int wv_stoi(const char* s, int def)
 {
 	char* end = NULL;
-	long v = strtol(s, &end, 10);
-	return end != s ? (int)v : def;
+	const int64_t v = strtoll(s, &end, 10);
+	if (end == s)
+	{
+		return def;
+	}
+	return v > INT32_MAX ? INT32_MAX : v < INT32_MIN ? INT32_MIN : (int)v;
 }
 
 long wv_stol(const char* s, int base, long def)
@@ -554,11 +558,114 @@ long wv_stol(const char* s, int base, long def)
 	return end != s ? v : def;
 }
 
-float wv_stof(const char* s, float def)
+/* ---- CSS numbers and dimensions ----------------------------------------------------------------------------- */
+
+enum
 {
+	/* The longest number text read; a longer one has no float it needs to be, and is refused. */
+	WV_NUMBER_TEXT_MAX = 64
+};
+
+static bool css_digit_at(const char* s, size_t len, size_t i)
+{
+	return i < len && s[i] >= '0' && s[i] <= '9';
+}
+
+bool wv_css_scan_number(const char* s, size_t len, size_t* pos, float* out)
+{
+	const size_t start = *pos;
+	size_t i = start;
+	if (i < len && (s[i] == '+' || s[i] == '-'))
+	{
+		++i;
+	}
+	size_t digits = 0;
+	while (css_digit_at(s, len, i))
+	{
+		++i;
+		++digits;
+	}
+	if (i < len && s[i] == '.')
+	{
+		++i;
+		size_t fraction = 0;
+		while (css_digit_at(s, len, i))
+		{
+			++i;
+			++fraction;
+		}
+		if (fraction == 0)
+		{
+			return false;
+		}
+		digits += fraction;
+	}
+	if (digits == 0 || i - start > WV_NUMBER_TEXT_MAX)
+	{
+		return false;
+	}
+	/* An 'e' that begins an exponent is refused; one that begins a unit, as in 2em or 1ex, is left for the unit. */
+	if (i < len && (s[i] == 'e' || s[i] == 'E'))
+	{
+		const size_t exponent = i + 1 < len && (s[i + 1] == '+' || s[i + 1] == '-') ? i + 2 : i + 1;
+		if (css_digit_at(s, len, exponent))
+		{
+			return false;
+		}
+	}
+	char text[WV_NUMBER_TEXT_MAX + 1];
+	memcpy(text, s + start, i - start);
+	text[i - start] = 0;
 	char* end = NULL;
-	float v = strtof(s, &end);
-	return end != s ? v : def;
+	const double v = strtod(text, &end);
+	if (end != text + (i - start) || v > WV_MAX_PX || v < -WV_MAX_PX)
+	{
+		return false;
+	}
+	*out = (float)v;
+	*pos = i;
+	return true;
+}
+
+bool wv_css_scan_unit(const char* s, size_t len, size_t* pos, wv_css_units* units)
+{
+	size_t i = *pos;
+	if (i < len && s[i] == '%')
+	{
+		*units = WV_CSS_UNITS_PERCENTAGE;
+		*pos = i + 1;
+		return true;
+	}
+	const size_t start = i;
+	while (i < len && ((s[i] >= 'a' && s[i] <= 'z') || (s[i] >= 'A' && s[i] <= 'Z')))
+	{
+		++i;
+	}
+	if (i == start)
+	{
+		*units = WV_CSS_UNITS_NONE;
+		return true;
+	}
+	const int index = wv_value_index_n(s + start, i - start, WV_CSS_UNITS_STRINGS, -1, ';');
+	if (index <= (int)WV_CSS_UNITS_NONE)
+	{
+		return false;
+	}
+	*units = (wv_css_units)index;
+	*pos = i;
+	return true;
+}
+
+bool wv_css_parse_number(const char* s, size_t len, float* out)
+{
+	size_t pos = 0;
+	return wv_css_scan_number(s, len, &pos, out) && pos == len;
+}
+
+bool wv_css_parse_dimension(const char* s, size_t len, float* value, wv_css_units* units)
+{
+	size_t pos = 0;
+	return wv_css_scan_number(s, len, &pos, value) && wv_css_scan_unit(s, len, &pos, units) && pos == len;
 }
 
 int wv_value_index_n(const char* val, size_t len, const char* strings, int def, char delim)
@@ -730,13 +837,13 @@ int wv_length_calc_percent(const wv_length* l, int width)
 {
 	if (l->calc)
 	{
-		return (int)((double)l->calc_percent / 100.0 * width + (double)l->calc_fixed);
+		return wv_px_d((double)l->calc_percent / 100.0 * width + (double)l->calc_fixed);
 	}
 	if (!wv_length_is_predefined(l))
 	{
 		if (l->units == WV_CSS_UNITS_PERCENTAGE)
 		{
-			return (int)((double)width * (double)l->value / 100.0);
+			return wv_px_d((double)width * (double)wv_length_val(l) / 100.0);
 		}
 		return (int)wv_length_val(l);
 	}
@@ -767,8 +874,9 @@ void wv_length_resolve_calc(wv_length* l, float font_size, float root_font_size,
 	{
 		return;
 	}
-	l->calc_fixed += l->calc_em * (font_size - 16.0f) + l->calc_rem * (root_font_size - 16.0f) +
-	                 l->calc_vw * vw / 100.0f + l->calc_vh * vh / 100.0f;
+	l->calc_fixed = wv_px_clamp_f(l->calc_fixed + l->calc_em * (font_size - 16.0f) +
+	                              l->calc_rem * (root_font_size - 16.0f) + l->calc_vw * vw / 100.0f +
+	                              l->calc_vh * vh / 100.0f);
 	l->calc_em = l->calc_rem = l->calc_vw = l->calc_vh = 0;
 }
 
@@ -802,7 +910,13 @@ void wv_length_from_string(wv_length* l, const char* str, const char* predefs, i
 	size_t len = strlen(str);
 	if (len > 5 && strncmp(str, "calc", 4) == 0)
 	{
-		wv_length_parse_calc(l, str);
+		/* A calc() that does not read whole is refused like any other value. */
+		if (!wv_length_parse_calc(l, str))
+		{
+			l->calc = false;
+			l->predefined = true;
+			l->predef_value = def;
+		}
 		return;
 	}
 	int predef = wv_value_index_n(str, len, predefs ? predefs : "", -1, ';');
@@ -812,28 +926,14 @@ void wv_length_from_string(wv_length* l, const char* str, const char* predefs, i
 		l->predef_value = predef;
 		return;
 	}
-	l->predefined = false;
-	size_t num = 0;
-	while (num < len && (isdigit((unsigned char)str[num]) || str[num] == '.' || str[num] == '+' || str[num] == '-'))
+	float value = 0.0f;
+	wv_css_units units = WV_CSS_UNITS_NONE;
+	if (wv_css_parse_dimension(str, len, &value, &units))
 	{
-		num++;
-	}
-	if (num)
-	{
-		char buf[64];
-		size_t n = num < sizeof buf - 1 ? num : sizeof buf - 1;
-		memcpy(buf, str, n);
-		buf[n] = 0;
-		char* end = NULL;
-		float v = strtof(buf, &end);
-		if (end != buf)
-		{
-			l->value = v;
-			l->units = num == len ? WV_CSS_UNITS_NONE
-			                      : (wv_css_units)wv_value_index_n(str + num, len - num, WV_CSS_UNITS_STRINGS,
-			                                                       WV_CSS_UNITS_NONE, ';');
-			return;
-		}
+		l->predefined = false;
+		l->value = value;
+		l->units = units;
+		return;
 	}
 	l->predefined = true;
 	l->predef_value = def;
@@ -929,67 +1029,34 @@ static bool calc_factor(calc_reader* r, calc_sum* out)
 		return true;
 	}
 
-	size_t start = r->pos;
-	if (r->text[r->pos] == '+' || r->text[r->pos] == '-')
-	{
-		++r->pos;
-	}
-	while (r->pos < r->len && (isdigit((unsigned char)r->text[r->pos]) || r->text[r->pos] == '.'))
-	{
-		++r->pos;
-	}
-	char number[64];
-	size_t n = r->pos - start < sizeof number - 1 ? r->pos - start : sizeof number - 1;
-	memcpy(number, r->text + start, n);
-	number[n] = 0;
-	char* end = NULL;
-	float value = strtof(number, &end);
-	if (end == number)
+	float value = 0.0f;
+	wv_css_units u = WV_CSS_UNITS_NONE;
+	if (!wv_css_scan_number(r->text, r->len, &r->pos, &value) || !wv_css_scan_unit(r->text, r->len, &r->pos, &u))
 	{
 		return false;
 	}
 
-	size_t unit_start = r->pos;
-	while (r->pos < r->len && (isalpha((unsigned char)r->text[r->pos]) || r->text[r->pos] == '%'))
-	{
-		++r->pos;
-	}
-	const char* unit = r->text + unit_start;
-	size_t unit_len = r->pos - unit_start;
-
 	memset(out, 0, sizeof *out);
-	out->dimension = unit_len != 0;
-	if (unit_len == 0)
+	out->dimension = u != WV_CSS_UNITS_NONE;
+	switch (u)
 	{
-		out->number = value;
-	}
-	else if (unit_len == 1 && unit[0] == '%')
-	{
-		out->percent = value;
-	}
-	else
-	{
-		wv_css_units u = (wv_css_units)wv_value_index_n(unit, unit_len, WV_CSS_UNITS_STRINGS, WV_CSS_UNITS_NONE, ';');
-		switch (u)
-		{
-		case WV_CSS_UNITS_EM: out->em = value; break;
-		case WV_CSS_UNITS_REM: out->rem = value; break;
-		case WV_CSS_UNITS_VW: out->vw = value; break;
-		case WV_CSS_UNITS_VH: out->vh = value; break;
-		case WV_CSS_UNITS_VMIN:
-		case WV_CSS_UNITS_VMAX: out->vw = value; break;
-		case WV_CSS_UNITS_NONE: return false;
-		case WV_CSS_UNITS_PERCENTAGE:
-		case WV_CSS_UNITS_IN:
-		case WV_CSS_UNITS_CM:
-		case WV_CSS_UNITS_MM:
-		case WV_CSS_UNITS_EX:
-		case WV_CSS_UNITS_PT:
-		case WV_CSS_UNITS_PC:
-		case WV_CSS_UNITS_PX:
-		case WV_CSS_UNITS_DPI:
-		case WV_CSS_UNITS_DPCM: out->px = wv_resolve_term_to_px(value, u); break;
-		}
+	case WV_CSS_UNITS_NONE: out->number = value; break;
+	case WV_CSS_UNITS_PERCENTAGE: out->percent = value; break;
+	case WV_CSS_UNITS_EM: out->em = value; break;
+	case WV_CSS_UNITS_REM: out->rem = value; break;
+	case WV_CSS_UNITS_VW: out->vw = value; break;
+	case WV_CSS_UNITS_VH: out->vh = value; break;
+	case WV_CSS_UNITS_VMIN:
+	case WV_CSS_UNITS_VMAX: out->vw = value; break;
+	case WV_CSS_UNITS_IN:
+	case WV_CSS_UNITS_CM:
+	case WV_CSS_UNITS_MM:
+	case WV_CSS_UNITS_EX:
+	case WV_CSS_UNITS_PT:
+	case WV_CSS_UNITS_PC:
+	case WV_CSS_UNITS_PX:
+	case WV_CSS_UNITS_DPI:
+	case WV_CSS_UNITS_DPCM: out->px = wv_resolve_term_to_px(value, u); break;
 	}
 	return true;
 }
@@ -1090,13 +1157,14 @@ bool wv_length_parse_calc(wv_length* l, const char* str)
 	{
 		return false;
 	}
-	/* A bare number in a length context is pixels. */
-	l->calc_percent = value.percent;
-	l->calc_fixed = value.px + value.number + (value.em + value.rem) * 16.0f;
-	l->calc_em = value.em;
-	l->calc_rem = value.rem;
-	l->calc_vw = value.vw;
-	l->calc_vh = value.vh;
+	/* A bare number in a length context is pixels. Each part is held finite and within WV_MAX_PX: the terms can
+	   overflow, and an infinite or NaN part would poison every sum it reaches. */
+	l->calc_percent = wv_px_clamp_f(value.percent);
+	l->calc_fixed = wv_px_clamp_f(value.px + value.number + (value.em + value.rem) * 16.0f);
+	l->calc_em = wv_px_clamp_f(value.em);
+	l->calc_rem = wv_px_clamp_f(value.rem);
+	l->calc_vw = wv_px_clamp_f(value.vw);
+	l->calc_vh = wv_px_clamp_f(value.vh);
 	return true;
 }
 
@@ -1262,11 +1330,6 @@ static bool can_parse(const char* s)
 	return s != NULL && (s[0] == '#' || wv_nicmp(s, "rgb", 3) == 0 || wv_nicmp(s, "hsl", 3) == 0);
 }
 
-static int clamp_byte(int v)
-{
-	return wv_clamp(v, 0, 255);
-}
-
 /* The tokens between ( and the last ), split on delims, written into a fixed table: no arena is needed. */
 static int color_tokens(const char* s, const char* delims, char tokens[4][32])
 {
@@ -1302,20 +1365,48 @@ static int color_tokens(const char* s, const char* delims, char tokens[4][32])
 	return count;
 }
 
-static bool ends_percent(const char* tok)
+/* A colour's number, read as a CSS number with an optional percent sign; text that is not one reads as 0. */
+static float color_number(const char* tok, bool* percent)
 {
-	size_t n = strlen(tok);
-	return n && tok[n - 1] == '%';
+	float value = 0.0f;
+	wv_css_units units = WV_CSS_UNITS_NONE;
+	*percent = false;
+	if (!wv_css_parse_dimension(tok, strlen(tok), &value, &units) ||
+	    (units != WV_CSS_UNITS_NONE && units != WV_CSS_UNITS_PERCENTAGE))
+	{
+		return 0.0f;
+	}
+	*percent = units == WV_CSS_UNITS_PERCENTAGE;
+	return value;
+}
+
+/* A hue in degrees: a number alone, or with the unit "deg", which is not a length's. */
+static float hue_number(char* tok)
+{
+	const size_t len = strlen(tok);
+	bool percent = false;
+	if (len > 3 && wv_icmp(tok + len - 3, "deg") == 0)
+	{
+		tok[len - 3] = 0;
+	}
+	return color_number(tok, &percent);
+}
+
+/* What separates a colour function's components: CSS white space, the comma of the older syntax, and the solidus
+   before an alpha. */
+static const char g_color_delims[] = ", \t\r\n\f/";
+
+/* A channel of 0 to 255 from a float, clamped before it is converted. */
+static uint8_t byte_of(float v)
+{
+	return v <= 0.0f ? 0 : v >= 255.0f ? 255 : (uint8_t)v;
 }
 
 static uint8_t parse_alpha(const char* tok)
 {
-	float a = strtof(tok, NULL);
-	if (ends_percent(tok))
-	{
-		return (uint8_t)clamp_byte((int)(a * 255.0f / 100.0f));
-	}
-	return (uint8_t)clamp_byte((int)(a * 255.0f));
+	bool percent = false;
+	const float a = color_number(tok, &percent);
+	return byte_of(percent ? a * 255.0f / 100.0f : a * 255.0f);
 }
 
 static float hue2rgb(float p, float q, float t)
@@ -1388,18 +1479,13 @@ static wv_color parse_rgb(const char* str)
 	else if (!wv_nicmp(str, "rgb", 3))
 	{
 		char tokens[4][32];
-		int count = color_tokens(str, ", \t/", tokens);
+		int count = color_tokens(str, g_color_delims, tokens);
 		uint8_t* channels[3] = {&result.red, &result.green, &result.blue};
 		for (int i = 0; i < count && i < 3; i++)
 		{
-			if (ends_percent(tokens[i]))
-			{
-				*channels[i] = (uint8_t)clamp_byte((int)(strtof(tokens[i], NULL) * 255.0f / 100.0f));
-			}
-			else
-			{
-				*channels[i] = (uint8_t)clamp_byte(wv_stoi(tokens[i], 0));
-			}
+			bool percent = false;
+			const float v = color_number(tokens[i], &percent);
+			*channels[i] = byte_of(percent ? v * 255.0f / 100.0f : v);
 		}
 		if (count >= 4)
 		{
@@ -1409,12 +1495,13 @@ static wv_color parse_rgb(const char* str)
 	else if (!wv_nicmp(str, "hsl", 3))
 	{
 		char tokens[4][32];
-		int count = color_tokens(str, ", \t", tokens);
+		int count = color_tokens(str, g_color_delims, tokens);
 		if (count >= 3)
 		{
-			float h = strtof(tokens[0], NULL);
-			float sat = strtof(tokens[1], NULL) / 100.0f;
-			float lit = strtof(tokens[2], NULL) / 100.0f;
+			bool percent = false;
+			float h = hue_number(tokens[0]);
+			float sat = color_number(tokens[1], &percent) / 100.0f;
+			float lit = color_number(tokens[2], &percent) / 100.0f;
 			h = fmodf(h, 360.0f);
 			if (h < 0)
 			{

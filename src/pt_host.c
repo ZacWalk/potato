@@ -10,6 +10,7 @@
 #include "libdesktop/sys/thread.h"
 
 #include <ctype.h>
+#include <float.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -257,7 +258,7 @@ typedef enum pt_job_state
 
 /* One resource a document asked for. Only the UI thread takes a slot, starts it, answers it and retires it; it alone
    writes doc, request, kind and mode, and they stay put while the slot is taken. The session's callbacks touch only a
-   fetching job: its state, ok, http_status and a reference to its scratch file. The decode strand touches only a
+   fetching job: its state, ok, http_status, landed and a reference to its scratch file. The decode strand touches only a
    decoding job: it moves out the url of a local file or a data: URL and the reference to a response's scratch file,
    and gives back state, ok, decoded, text and image. A ticket names a job - its slot and the generation the slot was
    taken with - so a callback, decode or post that outlives its job, answered or cancelled with its document, finds
@@ -276,6 +277,8 @@ typedef struct pt_res_job
 	pt_res_mode mode;
 	char* url; /* The job's copy: a local path, a data: URL or the URL fetched. */
 	size_t url_len;
+	char* landed; /* Owned: where a fetch's redirects led, or NULL. */
+	size_t landed_len;
 	bool decoded; /* The decode strand answered it: text and image are what it made. */
 	char* text;   /* Owned, text_len + 1 bytes: a decoded stylesheet. */
 	size_t text_len;
@@ -968,7 +971,17 @@ static double svg_number(dd_string value)
 	buf[len] = 0;
 	char* end = NULL;
 	const double r = strtod(buf, &end);
-	return end != buf && r > 0.0 ? r : 0.0;
+	return end != buf && r > 0.0 && r <= DBL_MAX ? r : 0.0;
+}
+
+/* A placeholder's side in pixels: 1 to 2048, whatever the number was. */
+static int32_t svg_side(double v)
+{
+	if (!(v >= 1.0))
+	{
+		return 1;
+	}
+	return v >= 2048.0 ? 2048 : (int32_t)(v + 0.5);
 }
 
 static wv_image* make_svg_placeholder(dd_string text)
@@ -1015,13 +1028,15 @@ static wv_image* make_svg_placeholder(dd_string text)
 			{
 				break;
 			}
+			/* Only a finite, positive extent counts; anything else is no viewBox size. */
+			const double extent = v > 0.0 && v <= DBL_MAX ? v : 0.0;
 			if (part == 2)
 			{
-				view_w = v;
+				view_w = extent;
 			}
 			if (part == 3)
 			{
-				view_h = v;
+				view_h = extent;
 			}
 			cur = num_end;
 		}
@@ -1051,10 +1066,8 @@ static wv_image* make_svg_placeholder(dd_string text)
 		height = 150.0;
 	}
 
-	int32_t bw = (int32_t)(width + 0.5);
-	int32_t bh = (int32_t)(height + 0.5);
-	bw = bw < 1 ? 1 : (bw > 2048 ? 2048 : bw);
-	bh = bh < 1 ? 1 : (bh > 2048 ? 2048 : bh);
+	const int32_t bw = svg_side(width);
+	const int32_t bh = svg_side(height);
 
 	size_t stride = 0;
 	size_t bytes = 0;
@@ -1182,30 +1195,6 @@ static bool host_image_stand_in(void* ctx, const wv_image* img)
 	return img != NULL && img->stand_in;
 }
 
-static dd_string read_file_to_arena(dd_string path, dd_arena* out)
-{
-	size_t size = 0;
-	if (sys_file_read_all(path, dd_slice_u8_make(NULL, 0), &size, NULL) != DD_TOO_SMALL || size == 0)
-	{
-		if (size == 0)
-		{
-			return dd_string_make(NULL, 0);
-		}
-	}
-	uint8_t* buf = (uint8_t*)dd_arena_alloc_uninit(out, size + 1, 1);
-	if (buf == NULL)
-	{
-		return dd_string_make(NULL, 0);
-	}
-	size_t got = 0;
-	if (sys_file_read_all(path, dd_slice_u8_make(buf, size), &got, NULL) != DD_OK || got == 0)
-	{
-		return dd_string_make(NULL, 0);
-	}
-	buf[got] = 0;
-	return dd_string_make(buf, got);
-}
-
 /* Reads a stylesheet into out, or decodes an image with out for its working memory, which it gives back. Safe on any
    thread: the image is made with no texture. */
 static void decode_local_resource(wv_resource_kind kind, dd_string path, dd_arena* out, bool* ok, dd_string* text,
@@ -1216,8 +1205,7 @@ static void decode_local_resource(wv_resource_kind kind, dd_string path, dd_aren
 	*image = NULL;
 	if (kind == WV_RESOURCE_STYLESHEET)
 	{
-		*text = read_file_to_arena(path, out);
-		*ok = text->len != 0;
+		*ok = pt_read_local_file(path, PT_MAX_RESOURCE_BYTES, out, text) == DD_OK;
 		return;
 	}
 	const dd_arena_mark mark = dd_arena_save(out);
@@ -1234,8 +1222,8 @@ static void decode_local_resource(wv_resource_kind kind, dd_string path, dd_aren
 		{
 			dd_block_free(&block->header, g_host.alloc);
 		}
-		const dd_string svg_text = read_file_to_arena(path, out);
-		if (svg_text.len != 0)
+		dd_string svg_text = dd_string_make(NULL, 0);
+		if (pt_read_local_file(path, PT_MAX_RESOURCE_BYTES, out, &svg_text) == DD_OK && svg_text.len != 0)
 		{
 			*image = make_svg_placeholder(svg_text);
 			*ok = *image != NULL;
@@ -1301,28 +1289,30 @@ pt_data_result pt_read_data_url(wv_resource_kind kind, dd_string url, dd_arena* 
 
 /* ---- Async resource loading --------------------------------------------------------------------------------- */
 
+/* The local path a resource names, or empty when it names none. A file URL's path is decoded once, its query and
+   fragment left off; a plain path ends at its first '?' or '#'. */
 static dd_string local_resource_path(dd_string url, dd_arena* out)
 {
 	dd_string path = url;
-	if (path.len >= 7 && pt_find_ignoring_case(dd_string_make(path.p, 7), dd_string_cstr("file://")) == 0)
+	if (pt_is_file_url(url))
 	{
-		path = pt_resolve_url(dd_string_make(NULL, 0), path, out);
+		path = pt_file_url_path(url, out);
+	}
+	else
+	{
+		for (size_t i = 0; i < url.len; ++i)
+		{
+			if (url.p[i] == '?' || url.p[i] == '#')
+			{
+				path = dd_string_make(url.p, i);
+				break;
+			}
+		}
 	}
 	const bool drive = path.len >= 3 && isalpha(path.p[0]) && path.p[1] == ':' &&
 	                   (path.p[2] == '/' || path.p[2] == '\\');
 	const bool rooted = path.len > 0 && (path.p[0] == '/' || path.p[0] == '\\');
-	if (!drive && !rooted)
-	{
-		return dd_string_make(NULL, 0);
-	}
-	for (size_t i = 0; i < path.len; ++i)
-	{
-		if (path.p[i] == '?' || path.p[i] == '#')
-		{
-			return dd_string_make(path.p, i);
-		}
-	}
-	return path;
+	return drive || rooted ? path : dd_string_make(NULL, 0);
 }
 
 /* ---- Resource jobs ------------------------------------------------------------------------------------------ */
@@ -1445,6 +1435,10 @@ static void drop_job(const pt_res_job* job)
 	if (job->url != NULL)
 	{
 		dd_free(g_host.alloc, job->url, job->url_len + 1);
+	}
+	if (job->landed != NULL)
+	{
+		dd_free(g_host.alloc, job->landed, job->landed_len + 1);
 	}
 	if (job->text != NULL)
 	{
@@ -1623,6 +1617,25 @@ static void begin_decode(uint64_t ticket)
 /* Each runs on a session thread with the job's ticket as its context, and touches the job only while it is fetching.
    The last hands a whole response to the decode strand. */
 
+/* Where the response came from, once, before its headers. */
+static void http_res_url(void* ctx, dd_string url)
+{
+	char* landed = dup_cstr_alloc(url);
+	sys_mutex_lock_exclusive(&g_host.jobs_lock);
+	pt_res_job* j = job_of((uint64_t)(uintptr_t)ctx);
+	if (landed != NULL && j != NULL && j->state == PT_JOB_FETCHING && j->landed == NULL)
+	{
+		j->landed = landed;
+		j->landed_len = url.len;
+		landed = NULL;
+	}
+	sys_mutex_unlock_exclusive(&g_host.jobs_lock);
+	if (landed != NULL)
+	{
+		dd_free(g_host.alloc, landed, url.len + 1);
+	}
+}
+
 static void http_res_headers(void* ctx, int32_t status, dd_string content_type, uint64_t content_length,
                              dd_string content_range)
 {
@@ -1746,6 +1759,7 @@ static bool start_http(uint64_t ticket)
 	web_async_callbacks cb;
 	memset(&cb, 0, sizeof cb);
 	cb.ctx = (void*)(uintptr_t)ticket;
+	cb.url = http_res_url;
 	cb.headers = http_res_headers;
 	cb.data = http_res_data;
 	cb.complete = http_res_complete;
@@ -1824,7 +1838,13 @@ static void answer_job(const pt_res_job* job)
 	{
 		dd_free(g_host.alloc, job->url, job->url_len + 1);
 	}
-	wv_document_resource_arrived(job->doc, job->request, ok, text, image);
+	wv_document_resource_arrived(job->doc, job->request, ok,
+	                             dd_string_make((const uint8_t*)job->landed, job->landed != NULL ? job->landed_len : 0),
+	                             text, image);
+	if (job->landed != NULL)
+	{
+		dd_free(g_host.alloc, job->landed, job->landed_len + 1);
+	}
 	if (job->text != NULL)
 	{
 		dd_free(g_host.alloc, job->text, job->text_len + 1);
@@ -1984,8 +2004,16 @@ static bool host_load_resource(void* ctx, wv_document* doc, uint32_t request, wv
 	dd_string source = url;
 	if (local.len != 0)
 	{
-		mode = PT_RES_LOCAL;
-		source = local;
+		/* A web page reads no file of this machine. A local path is held in PT_URL_CAP-sized buffers, so one that does
+		   not fit is refused, and a path naming another machine is network access, which a session without the network
+		   never makes. */
+		const bool allowed = !pt_is_web_url(wv_document_url(doc)) && local.len < PT_URL_CAP &&
+		                     (g_host.network_open || !pt_is_remote_file_path(local));
+		if (allowed)
+		{
+			mode = PT_RES_LOCAL;
+			source = local;
+		}
 	}
 	else if (url.len >= 5 && pt_find_ignoring_case(dd_string_make(url.p, 5), dd_string_cstr("data:")) == 0)
 	{

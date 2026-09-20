@@ -156,7 +156,9 @@ static track_breadth parse_breadth(dd_arena* a, const char* token)
 	else if (len > 2 && wv_ends_with(value, "fr") && !wv_starts_cs(value, "calc"))
 	{
 		result.kind = BREADTH_FR;
-		const float fr = wv_stof(wv_substr(a, value, 0, len - 2), 1.0f);
+		/* Text that is not a number leaves the factor at its default of 1. */
+		float fr = 1.0f;
+		(void)wv_css_parse_number(value, len - 2, &fr);
 		result.fr = fr > 0.0f ? fr : 0.0f;
 	}
 	else

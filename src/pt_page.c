@@ -233,20 +233,21 @@ static void page_wv_invalidate(void* ctx)
 static void page_wv_open(void* ctx, dd_string url)
 {
 	pt_page_state* p = (pt_page_state*)ctx;
-	if (url.len >= sizeof p->open_url)
+	if (!pt_url_copy(p->open_url, url))
 	{
 		pt_eval_log((dd_string)DD_STR("Link not followed: its address is too long"));
 		return;
 	}
-	if (url.len != 0)
-	{
-		memcpy(p->open_url, url.p, url.len);
-	}
-	p->open_url[url.len] = 0;
 	p->open_pending = true;
 }
 
-/* Navigating destroys the document, so a clicked link is followed only after the document's call has returned. */
+bool pt_page_may_open(const pt_page_state* p, dd_string link)
+{
+	return p->doc == NULL || !pt_is_web_url(wv_document_url(p->doc)) || pt_is_web_url(link);
+}
+
+/* Navigating destroys the document, so a clicked link is followed only after the document's call has returned. A web
+   page's link is resolved against the page, and followed only where it names a web address. */
 static void follow_open_link(pt_page_state* p)
 {
 	if (!p->open_pending)
@@ -254,7 +255,22 @@ static void follow_open_link(pt_page_state* p)
 		return;
 	}
 	p->open_pending = false;
-	pt_navigate(dd_string_cstr(p->open_url), true);
+	pt_app_state* a = pt_app();
+	const dd_arena_mark mark = dd_arena_save(&a->scratch);
+	dd_string link = dd_arena_string(&a->scratch, dd_string_cstr(p->open_url));
+	if (p->doc != NULL && pt_is_web_url(wv_document_url(p->doc)))
+	{
+		link = pt_resolve_url(wv_document_url(p->doc), link, &a->scratch);
+	}
+	if (pt_page_may_open(p, link))
+	{
+		pt_navigate(link, true);
+	}
+	else
+	{
+		pt_eval_log((dd_string)DD_STR("Link not followed: a web page opens only web addresses"));
+	}
+	dd_arena_restore(&a->scratch, mark);
 }
 
 static void page_wv_diagnostic(void* ctx, dd_string message)

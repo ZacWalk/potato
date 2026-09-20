@@ -318,13 +318,11 @@ static void show_address(dd_string url)
 	}
 	else
 	{
-		const size_t n = url.len < PT_URL_CAP - 1 ? url.len : PT_URL_CAP - 1;
-		if (n != 0)
+		if (!pt_url_copy(g_app.title_view.address_buf, url))
 		{
-			memcpy(g_app.title_view.address_buf, url.p, n);
+			g_app.title_view.address_buf[0] = 0;
 		}
-		g_app.title_view.address_buf[n] = 0;
-		g_app.title_view.address.line.len = (uint32_t)n;
+		g_app.title_view.address.line.len = (uint32_t)strlen(g_app.title_view.address_buf);
 	}
 }
 
@@ -397,12 +395,20 @@ void pt_show_title(dd_string title)
 
 /* ---- Error page and page download --------------------------------------------------------------------------- */
 
+/* The address of the page shown. An address that does not fit PT_URL_CAP is not kept, so the address is left empty
+   rather than cut short. */
+static void set_current_url(pt_app_state* a, dd_string url)
+{
+	if (!pt_url_copy(a->current_url, url))
+	{
+		a->current_url[0] = 0;
+	}
+}
+
 static void show_error(dd_string url, dd_string title, dd_string detail)
 {
 	pt_app_state* a = &g_app;
-	const size_t ulen = url.len < PT_URL_CAP - 1 ? url.len : PT_URL_CAP - 1;
-	memcpy(a->current_url, url.p, ulen);
-	a->current_url[ulen] = 0;
+	set_current_url(a, url);
 
 	const dd_arena_mark mark = dd_arena_save(&a->scratch);
 	const dd_string et = pt_html_escape(title, &a->scratch);
@@ -439,12 +445,6 @@ static void show_error(dd_string url, dd_string title, dd_string detail)
 	dd_arena_restore(&a->scratch, mark);
 	a->eval.page_loaded = true;
 }
-
-enum
-{
-	/* The most of a page a download holds: a larger one fails rather than growing without end. */
-	PT_MAX_PAGE_BYTES = 64 * 1024 * 1024
-};
 
 typedef struct pt_page_dl
 {
@@ -799,27 +799,6 @@ static int32_t take_restore(pt_app_state* a)
 	return y;
 }
 
-static dd_string read_file_arena(dd_string path, dd_arena* out)
-{
-	size_t size = 0;
-	if (sys_file_read_all(path, dd_slice_u8_make(NULL, 0), &size, NULL) != DD_TOO_SMALL || size == 0)
-	{
-		return dd_string_make(NULL, 0);
-	}
-	uint8_t* buf = (uint8_t*)dd_arena_alloc_uninit(out, size + 1, 1);
-	if (buf == NULL)
-	{
-		return dd_string_make(NULL, 0);
-	}
-	size_t got = 0;
-	if (sys_file_read_all(path, dd_slice_u8_make(buf, size), &got, NULL) != DD_OK)
-	{
-		return dd_string_make(NULL, 0);
-	}
-	buf[got] = 0;
-	return dd_string_make(buf, got);
-}
-
 static void load_url(dd_string url)
 {
 	pt_app_state* a = &g_app;
@@ -839,9 +818,7 @@ static void load_url(dd_string url)
 	if (dd_string_eq(doc_url, (dd_string)DD_STR("res://test.htm")) ||
 	    dd_string_eq(doc_url, (dd_string)DD_STR("about:blank")))
 	{
-		const size_t ulen = url.len < PT_URL_CAP - 1 ? url.len : PT_URL_CAP - 1;
-		memcpy(a->current_url, url.p, ulen);
-		a->current_url[ulen] = 0;
+		set_current_url(a, url);
 		const dd_string res_html = sys_resource_text((dd_string)DD_STR("test.htm"));
 		pt_page_load_html(&a->page, doc_url, res_html, (dd_string)DD_STR("text/html"), frag, take_restore(a));
 		a->eval.page_loaded = true;
@@ -855,7 +832,8 @@ static void load_url(dd_string url)
 			{url, dd_string_make(NULL, 0)},
 			{doc_url, frag},
 		};
-		for (size_t i = 0; i < 2; ++i)
+		/* A file URL's '#' is its fragment, and its path decodes once: only the URL without the fragment names the file. */
+		for (size_t i = pt_is_file_url(url) ? 1 : 0; i < 2; ++i)
 		{
 			const dd_string cand = candidates[i][0];
 			const dd_string anchor = candidates[i][1];
@@ -864,6 +842,16 @@ static void load_url(dd_string url)
 				continue;
 			}
 			const dd_string local = pt_absolute_file_path(cand, &a->scratch);
+			/* Without the network tier an agent session never reaches another machine through a file path. */
+			if (a->agent_mode && !a->agent_options.allow.network &&
+			    (pt_is_remote_file_path(cand) || pt_is_remote_file_path(local)))
+			{
+				show_error(url, (dd_string)DD_STR("The network is not allowed"),
+				           (dd_string)DD_STR("This agent session opens local files and Potato's own pages: "
+				                             "-mcp-allow:network lets it open files on other machines."));
+				dd_arena_restore(&a->scratch, mark);
+				return;
+			}
 			sys_file_info info;
 			if (sys_path_info(local, &info, NULL) != DD_OK)
 			{
@@ -875,12 +863,16 @@ static void load_url(dd_string url)
 				dd_arena_restore(&a->scratch, mark);
 				return;
 			}
-			const size_t ulen = url.len < PT_URL_CAP - 1 ? url.len : PT_URL_CAP - 1;
-			memcpy(a->current_url, url.p, ulen);
-			a->current_url[ulen] = 0;
-			const dd_string bytes = read_file_arena(local, &a->scratch);
-			const dd_string ext = sys_path_extension(local);
-			if (ext.len == 4 && pt_find_ignoring_case(ext, (dd_string)DD_STR(".txt")) == 0)
+			set_current_url(a, url);
+			dd_string bytes = dd_string_make(NULL, 0);
+			const dd_status read_status = pt_read_local_file(local, PT_MAX_DOCUMENT_BYTES, &a->scratch, &bytes);
+			if (read_status != DD_OK)
+			{
+				show_error(url, (dd_string)DD_STR("The file could not be read"), dd_status_name(read_status));
+				dd_arena_restore(&a->scratch, mark);
+				return;
+			}
+			if (pt_is_text_file_path(local))
 			{
 				const dd_string html = pt_plain_text_page(bytes, dd_string_make(NULL, 0), &a->scratch);
 				pt_page_load_html(&a->page, local, html, (dd_string)DD_STR("text/html; charset=utf-8"), anchor,
@@ -942,7 +934,7 @@ static void load_url(dd_string url)
 		}
 		web_request req;
 		memset(&req, 0, sizeof req);
-		req.max_response_bytes = PT_MAX_PAGE_BYTES;
+		req.max_response_bytes = PT_MAX_DOCUMENT_BYTES;
 		if (web_async_get(a->http, doc_url, &req, &cb, &a->pending_http_id, NULL) != DD_OK)
 		{
 			dl_finish(d, (dd_string)DD_STR("The request could not be started."));
@@ -989,9 +981,7 @@ static void show_url(dd_string url, bool traversal, int32_t scroll_y)
 	                     pt_same_document(url, dd_string_cstr(a->current_url));
 	if (in_page)
 	{
-		const size_t ulen = url.len < PT_URL_CAP - 1 ? url.len : PT_URL_CAP - 1;
-		memcpy(a->current_url, url.p, ulen);
-		a->current_url[ulen] = 0;
+		set_current_url(a, url);
 		if (traversal && scroll_y >= 0)
 		{
 			pt_page_scroll_to_position(&a->page, scroll_y);
@@ -1012,18 +1002,25 @@ static void show_url(dd_string url, bool traversal, int32_t scroll_y)
 	pt_update_commands();
 }
 
-void pt_navigate(dd_string url, bool relative_to_page)
+bool pt_navigate(dd_string url, bool relative_to_page)
 {
 	pt_app_state* a = &g_app;
 	const dd_arena_mark mark = dd_arena_save(&a->scratch);
-	dd_string target = url;
+	/* A copy: the url may be a history entry's, which the history is about to move. */
+	dd_string target = dd_arena_string(&a->scratch, url);
 	if (relative_to_page && a->current_url[0] != 0)
 	{
-		const dd_string resolved = pt_resolve_url(dd_string_cstr(a->current_url), url, &a->scratch);
+		const dd_string resolved = pt_resolve_url(dd_string_cstr(a->current_url), target, &a->scratch);
 		if (resolved.len != 0)
 		{
 			target = resolved;
 		}
+	}
+	if (target.len >= PT_URL_CAP)
+	{
+		pt_eval_log((dd_string)DD_STR("Navigation refused: its address is too long"));
+		dd_arena_restore(&a->scratch, mark);
+		return false;
 	}
 	remember_scroll(a);
 	if (a->history_pos + 1 < a->history_count)
@@ -1039,15 +1036,31 @@ void pt_navigate(dd_string url, bool relative_to_page)
 		}
 		pt_history_entry* e = &a->history[a->history_count];
 		memset(e, 0, sizeof *e);
-		const size_t ulen = target.len < PT_URL_CAP - 1 ? target.len : PT_URL_CAP - 1;
-		memcpy(e->url, target.p, ulen);
-		e->url[ulen] = 0;
+		(void)pt_url_copy(e->url, target);
 		e->scroll_y = -1;
 		a->history_pos = a->history_count;
 		a->history_count++;
 	}
 	show_url(target, false, -1);
 	dd_arena_restore(&a->scratch, mark);
+	return true;
+}
+
+/* Records where the page asked for as asked has landed: the current address, and the history entry's while it still
+   holds asked. The address bar follows a change, and landed must fit PT_URL_CAP, which the caller has checked. */
+void pt_page_landed(dd_string asked, dd_string landed)
+{
+	pt_app_state* a = &g_app;
+	set_current_url(a, landed);
+	if (dd_string_eq(landed, asked))
+	{
+		return;
+	}
+	if (a->history_pos < a->history_count && dd_string_eq(dd_string_cstr(a->history[a->history_pos].url), asked))
+	{
+		(void)pt_url_copy(a->history[a->history_pos].url, landed);
+	}
+	show_address(landed);
 }
 
 void pt_navigate_typed(dd_string text)
@@ -1075,34 +1088,42 @@ void pt_reload(void)
 	{
 		return;
 	}
-	const dd_string url = dd_string_cstr(a->history[a->history_pos].url);
+	const dd_arena_mark mark = dd_arena_save(&a->scratch);
+	const dd_string url = dd_arena_string(&a->scratch, dd_string_cstr(a->history[a->history_pos].url));
 	show_address(url);
 	a->pending_restore = a->page.doc != NULL ? a->page.scroll_y : -1;
 	load_url(url);
+	dd_arena_restore(&a->scratch, mark);
+}
+
+/* Moves one entry back or forward in the history, which must have one. The address is copied before the position moves,
+   and the entry's scroll position is restored once it loads. */
+static void move_in_history(pt_app_state* a, bool forward)
+{
+	const dd_arena_mark mark = dd_arena_save(&a->scratch);
+	const size_t to = forward ? a->history_pos + 1 : a->history_pos - 1;
+	const dd_string url = dd_arena_string(&a->scratch, dd_string_cstr(a->history[to].url));
+	const int32_t scroll_y = a->history[to].scroll_y;
+	remember_scroll(a);
+	a->history_pos = to;
+	show_url(url, true, scroll_y);
+	dd_arena_restore(&a->scratch, mark);
 }
 
 void pt_go_back(void)
 {
-	pt_app_state* a = &g_app;
-	if (!can_go_back(a))
+	if (can_go_back(&g_app))
 	{
-		return;
+		move_in_history(&g_app, false);
 	}
-	remember_scroll(a);
-	a->history_pos--;
-	show_url(dd_string_cstr(a->history[a->history_pos].url), true, a->history[a->history_pos].scroll_y);
 }
 
 void pt_go_forward(void)
 {
-	pt_app_state* a = &g_app;
-	if (!can_go_forward(a))
+	if (can_go_forward(&g_app))
 	{
-		return;
+		move_in_history(&g_app, true);
 	}
-	remember_scroll(a);
-	a->history_pos++;
-	show_url(dd_string_cstr(a->history[a->history_pos].url), true, a->history[a->history_pos].scroll_y);
 }
 
 /* ---- Zoom, full screen, find, menus ------------------------------------------------------------------------- */

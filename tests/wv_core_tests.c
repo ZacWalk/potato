@@ -63,6 +63,44 @@ static void core_css_length_em(dd_test* t)
 	DD_EXPECT_EQ_I64(t, (int64_t)WV_CSS_UNITS_EM, (int64_t)sz.units);
 }
 
+/* One reader of CSS numbers: an exponent, an unknown unit, trailing text or an overflow makes the value no length. */
+static void core_css_numbers_refuse_junk(dd_test* t)
+{
+	static const struct
+	{
+		const char* text;
+		bool valid;
+	} cases[] = {
+		{"3px", true},      {"+.5em", true},  {"100%", true},           {"-2.25pt", true}, {"1e3px", false},
+		{"1E-2px", false},  {"10foo", false}, {"5.px", false},          {"10 px", false},  {"12px;", false},
+		{"1.2.3px", false}, {"2e", false},    {"99999999999px", false}, {"0.5emx", false},
+	};
+	for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++)
+	{
+		wv_length sz;
+		memset(&sz, 0, sizeof sz);
+		wv_length_from_string(&sz, cases[i].text, "", 0);
+		DD_EXPECT(t, wv_length_is_predefined(&sz) != cases[i].valid);
+	}
+	wv_length px;
+	memset(&px, 0, sizeof px);
+	wv_length_from_string(&px, "1e3px", "", 0);
+	DD_EXPECT(t, wv_length_is_predefined(&px) && px.predef_value == 0);
+}
+
+/* A colour function's components are apart by any CSS white space, a comma or a solidus, and a hue may say "deg". */
+static void core_color_functions(dd_test* t)
+{
+	static const char* const greens[] = {"hsl(120, 100%, 50%)",      "hsl(120deg 100% 50%)", "hsl(120DEG\n100%\r\n50%)",
+	                                     "hsl(120 100% 50% / 100%)", "rgb(0\n255\f0)",       "rgb(0,\r\n255,\r\n0)"};
+	for (size_t i = 0; i < sizeof greens / sizeof greens[0]; i++)
+	{
+		const wv_color c = wv_color_from_string(greens[i]);
+		DD_EXPECT(t, c.red == 0 && c.green >= 254 && c.blue == 0 && c.alpha == 255);
+	}
+	DD_EXPECT_EQ_U64(t, 127, wv_color_from_string("hsl(120deg 100% 50% / 50%)").alpha);
+}
+
 static void core_smoke(dd_test* t)
 {
 	dd_string css = wv_master_stylesheet();
@@ -72,7 +110,8 @@ static void core_smoke(dd_test* t)
 static const dd_test_case core_cases[] = {
 	{"string_comparison", core_string_comparison},   {"printf_formatting", core_printf_formatting},
 	{"value_index_lookup", core_value_index_lookup}, {"find_value_index", core_find_value_index},
-	{"css_length_em", core_css_length_em},           {"smoke", core_smoke},
+	{"css_length_em", core_css_length_em},           {"css_numbers_refuse_junk", core_css_numbers_refuse_junk},
+	{"color_functions", core_color_functions},       {"smoke", core_smoke},
 };
 
 const dd_test_suite wv_core_suite = {"core", core_cases, sizeof core_cases / sizeof core_cases[0]};

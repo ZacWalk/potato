@@ -61,6 +61,13 @@ static const wv_entity g_entities[] = {
 	{"&amp;", 0x0026},
 	{"&lt;", 0x003C},
 	{"&gt;", 0x003E},
+	{"&apos;", 0x0027},
+	{"&AMP;", 0x0026},
+	{"&COPY;", 0x00A9},
+	{"&GT;", 0x003E},
+	{"&LT;", 0x003C},
+	{"&QUOT;", 0x0022},
+	{"&REG;", 0x00AE},
 	{"&nbsp;", 0x00A0},
 	{"&iexcl;", 0x00A1},
 	{"&cent;", 0x00A2},
@@ -73,7 +80,6 @@ static const wv_entity g_entities[] = {
 	{"&copy;", 0x00A9},
 	{"&ordf;", 0x00AA},
 	{"&laquo;", 0x00AB},
-	{"&lsaquo;", 0x00AB},
 	{"&not;", 0x00AC},
 	{"&shy;", 0x00AD},
 	{"&reg;", 0x00AE},
@@ -90,7 +96,6 @@ static const wv_entity g_entities[] = {
 	{"&sup1;", 0x00B9},
 	{"&ordm;", 0x00BA},
 	{"&raquo;", 0x00BB},
-	{"&rsaquo;", 0x00BB},
 	{"&frac14;", 0x00BC},
 	{"&frac12;", 0x00BD},
 	{"&frac34;", 0x00BE},
@@ -453,27 +458,19 @@ static void set_decoded(wv_scanner* sc)
 	sc->value_len = sc->value == wv_empty ? 0 : sc->decoded.len;
 }
 
+/* The code point of a named reference. HTML matches names exactly, case included; zero when none matches. */
 static uint32_t lookup_entity(const char* name, size_t n)
 {
-	uint32_t fallback = 0;
 	for (size_t i = 0; i < sizeof g_entities / sizeof g_entities[0]; i++)
 	{
 		/* Entries are stored as "&name;". */
 		const char* code = g_entities[i].code + 1;
-		if (strlen(code) != n + 1 || code[n] != ';')
-		{
-			continue;
-		}
-		if (memcmp(code, name, n) == 0)
+		if (strlen(code) == n + 1 && code[n] == ';' && memcmp(code, name, n) == 0)
 		{
 			return g_entities[i].cp;
 		}
-		if (!fallback && wv_nicmp(code, name, n) == 0)
-		{
-			fallback = g_entities[i].cp;
-		}
 	}
-	return fallback;
+	return 0;
 }
 
 static int hex_digit(char c)
@@ -493,6 +490,37 @@ static int hex_digit(char c)
 	return -1;
 }
 
+static int numeric_digit(char c, bool hex)
+{
+	if (c >= '0' && c <= '9')
+	{
+		return c - '0';
+	}
+	return hex ? hex_digit(c) : -1;
+}
+
+/* The C1 controls, U+0080 to U+009F: a numeric reference to one names the Windows-1252 character of its byte. */
+static const uint16_t g_cp1252_c1[32] = {
+	0x20AC, 0x0081, 0x201A, 0x0192, 0x201E, 0x2026, 0x2020, 0x2021, 0x02C6, 0x2030, 0x0160,
+	0x2039, 0x0152, 0x008D, 0x017D, 0x008F, 0x0090, 0x2018, 0x2019, 0x201C, 0x201D, 0x2022,
+	0x2013, 0x2014, 0x02DC, 0x2122, 0x0161, 0x203A, 0x0153, 0x009D, 0x017E, 0x0178,
+};
+
+/* The character a numeric reference names, as HTML reads it: zero, a surrogate and anything past U+10FFFF are
+   U+FFFD. */
+static uint32_t numeric_character(uint32_t cp)
+{
+	if (cp == 0 || cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF))
+	{
+		return 0xFFFD;
+	}
+	if (cp >= 0x80 && cp <= 0x9F)
+	{
+		return g_cp1252_c1[cp - 0x80];
+	}
+	return cp;
+}
+
 /* pos is just past '&'. Appends the replacement to the decoded buffer, or the ampersand when it names nothing. */
 static bool decode_entity(wv_scanner* sc)
 {
@@ -500,41 +528,27 @@ static bool decode_entity(wv_scanner* sc)
 	if (peek(sc) == '#')
 	{
 		size_t p = sc->pos + 1;
-		uint32_t cp = 0;
-		bool any = false;
-		if (p < sc->len && (sc->src[p] == 'x' || sc->src[p] == 'X'))
+		const bool hex = p < sc->len && (sc->src[p] == 'x' || sc->src[p] == 'X');
+		if (hex)
 		{
 			++p;
-			for (int d; p < sc->len && (d = hex_digit(sc->src[p])) >= 0; ++p)
-			{
-				cp = cp * 16 + (uint32_t)d;
-				any = true;
-				if (cp > 0x10FFFF)
-				{
-					break;
-				}
-			}
 		}
-		else
+		/* Every digit is read, as HTML reads them; the value stops growing past U+10FFFF, which is no character. */
+		uint32_t cp = 0;
+		bool any = false;
+		for (int d; p < sc->len && (d = numeric_digit(sc->src[p], hex)) >= 0; ++p)
 		{
-			for (; p < sc->len && sc->src[p] >= '0' && sc->src[p] <= '9'; ++p)
-			{
-				cp = cp * 10 + (uint32_t)(sc->src[p] - '0');
-				any = true;
-				if (cp > 0x10FFFF)
-				{
-					break;
-				}
-			}
+			cp = cp > 0x10FFFF ? cp : cp * (hex ? 16u : 10u) + (uint32_t)d;
+			any = true;
 		}
-		if (any && cp && cp <= 0x10FFFF)
+		if (any)
 		{
 			if (p < sc->len && sc->src[p] == ';')
 			{
 				++p;
 			}
 			sc->pos = p;
-			wv_sb_utf8(&sc->decoded, cp);
+			wv_sb_utf8(&sc->decoded, numeric_character(cp));
 			return true;
 		}
 	}
@@ -951,6 +965,13 @@ typedef struct wv_parser
 	dd_arena* a;
 	WV_VEC(wv_element*) stack;
 	wv_element* root;
+	/* The one body, once one has begun, and whether a head has: HTML keeps one of each. */
+	wv_element* body;
+	bool head_seen;
+	/* The element the current start tag's attributes go to: NULL for a tag that is ignored, and for none. A body
+	   that is begun again takes the attributes it does not already have (attr_merge). */
+	wv_element* attr_target;
+	bool attr_merge;
 } wv_parser;
 
 typedef struct tag_type
@@ -1002,8 +1023,6 @@ static const omitted_end_tags g_omitted_end_tags[] = {
 	{"li", "li"},
 	{"dt", "dt;dd"},
 	{"dd", "dt;dd"},
-	{"p", "address;article;aside;blockquote;div;dl;fieldset;footer;form;h1;h2;h3;h4;h5;h6;"
-          "header;hgroup;hr;main;nav;ol;p;pre;section;table;ul"},
 	{"rb", "rb;rt;rtc;rp"},
 	{"rt", "rb;rt;rtc;rp"},
 	{"rtc", "rb;rt;rtc;rp"},
@@ -1020,6 +1039,16 @@ static const omitted_end_tags g_omitted_end_tags[] = {
 
 static const char g_void_elements[] =
 	"area;base;br;col;command;embed;hr;img;input;keygen;link;meta;param;source;track;wbr";
+
+/* The head's content: a start tag for one of these, before any body, belongs in a head. */
+static const char g_head_content[] = "base;link;meta;noscript;script;style;template;title";
+
+/* The start of one of these closes an open p, and what lies in it, unless a table cell, table, object, button or
+   template lies between them: HTML's button scope. */
+static const char g_closes_paragraph[] =
+	"address;article;aside;blockquote;center;details;dialog;dir;div;dl;fieldset;figcaption;figure;footer;form;h1;h2;"
+	"h3;h4;h5;h6;header;hgroup;hr;listing;main;menu;nav;ol;p;pre;search;section;summary;table;ul";
+static const char g_scope_stops[] = "applet;button;caption;html;marquee;object;table;td;template;th";
 
 static wv_element* create_element(wv_parser* p, const char* tag)
 {
@@ -1051,8 +1080,12 @@ static void push_element(wv_parser* p, wv_element* el)
 	{
 		return;
 	}
-	/* A refused child stays on the stack, out of the tree, so what it holds goes nowhere too. */
-	wv_el_append_child(WV_BACK(&p->stack), el);
+	/* A refused child stays on the stack, out of the tree, so what it holds goes nowhere too. Past WV_MAX_TREE_DEPTH
+	   an element joins the deepest element allowed, as its sibling would, rather than going deeper: the cascade,
+	   layout and painting recurse through the tree, and the tree's depth must not be the page's to choose. The stack
+	   keeps every open element, so end tags still match. */
+	wv_element* parent = p->stack.len >= WV_MAX_TREE_DEPTH ? p->stack.p[WV_MAX_TREE_DEPTH - 1] : WV_BACK(&p->stack);
+	wv_el_append_child(parent, el);
 	WV_PUSH(p->a, &p->stack, el);
 }
 
@@ -1115,7 +1148,37 @@ static void close_omitted_end(wv_parser* p, const char* tag)
 	}
 }
 
-static void parse_tag_start(wv_parser* p, const char* tag);
+/* HTML's close a p element: the open p in button scope of a start tag from g_closes_paragraph is closed with everything
+   opened inside it. */
+static void close_paragraph(wv_parser* p)
+{
+	for (uint32_t i = p->stack.len; i-- > 0;)
+	{
+		const char* t = p->stack.p[i]->tag;
+		if (wv_eq(t, "p"))
+		{
+			p->stack.len = i;
+			return;
+		}
+		if (wv_value_in_list(t, g_scope_stops))
+		{
+			return;
+		}
+	}
+}
+
+/* Begins the body that content under the root takes. */
+static void open_implicit_body(wv_parser* p)
+{
+	wv_element* body = create_element(p, "body");
+	if (body != NULL)
+	{
+		push_element(p, body);
+		p->body = body;
+	}
+}
+
+static wv_element* parse_tag_start(wv_parser* p, const char* tag);
 
 static void open_omitted_start(wv_parser* p, const char* tag)
 {
@@ -1136,27 +1199,68 @@ static void open_omitted_start(wv_parser* p, const char* tag)
 	}
 }
 
-static void parse_tag_start(wv_parser* p, const char* tag)
+static wv_element* parse_tag_start(wv_parser* p, const char* tag)
 {
 	pop_void_element(p);
-	/* The root html element is made before parsing. */
+	/* The root html element is made before parsing, and its attributes come with its own start tag. */
 	if (wv_ieq(tag, "html"))
 	{
-		return;
+		return p->root;
+	}
+	/* One body: a later body start tag adds the attributes it lacks. One head, before the body: a later one is ignored. */
+	if (wv_ieq(tag, "body") && p->body != NULL)
+	{
+		p->attr_merge = true;
+		return p->body;
+	}
+	if (wv_ieq(tag, "head") && (p->head_seen || p->body != NULL))
+	{
+		return NULL;
+	}
+	/* Anything but head content ends an open head, as a body begins with it. */
+	if (wv_eq(top_tag(p), "head") && !wv_value_in_list(tag, g_head_content))
+	{
+		pop_element_to(p, "head", wv_empty);
+	}
+	/* Under the root, head content opens a head while no body has begun; anything else that is not a head or a body
+	   opens the body. */
+	if (p->stack.len && wv_eq(top_tag(p), "html") && !wv_ieq(tag, "head") && !wv_ieq(tag, "body"))
+	{
+		if (wv_value_in_list(tag, g_head_content) && !p->head_seen && p->body == NULL)
+		{
+			wv_element* head = create_element(p, "head");
+			if (head != NULL)
+			{
+				push_element(p, head);
+				p->head_seen = true;
+			}
+		}
+		else
+		{
+			open_implicit_body(p);
+		}
 	}
 	wv_element* el = create_element(p, tag);
 	if (el == NULL)
 	{
-		return;
+		return NULL;
 	}
-	/* Under the root, what is not a head or a body goes in a body. */
-	if (p->stack.len && wv_eq(top_tag(p), "html") && !wv_value_in_list(tag, "head;body"))
+	if (wv_ieq(tag, "head"))
 	{
-		push_element(p, create_element(p, "body"));
+		p->head_seen = true;
+	}
+	else if (wv_ieq(tag, "body"))
+	{
+		p->body = el;
+	}
+	if (wv_value_in_list(tag, g_closes_paragraph))
+	{
+		close_paragraph(p);
 	}
 	close_omitted_end(p, tag);
 	open_omitted_start(p, tag);
 	push_element(p, el);
+	return el;
 }
 
 static void parse_tag_end(wv_parser* p, const char* tag)
@@ -1193,11 +1297,17 @@ static void parse_word(wv_parser* p, const char* val, size_t n)
 	{
 		return;
 	}
+	/* A void element ends first: the text after it, in a head, still ends the head. */
+	pop_void_element(p);
+	/* Text ends a head, and begins the body that holds it. */
+	if (wv_eq(top_tag(p), "head"))
+	{
+		pop_element_to(p, "head", wv_empty);
+	}
 	if (wv_eq(top_tag(p), "html"))
 	{
-		push_element(p, create_element(p, "body"));
+		open_implicit_body(p);
 	}
-	pop_void_element(p);
 	if (p->stack.len)
 	{
 		wv_el_append_text(WV_BACK(&p->stack), val, n);
@@ -1217,6 +1327,13 @@ static void parse_open(wv_parser* p, wv_element_type type)
 {
 	pop_void_element(p);
 	push_element(p, wv_element_make(p->doc, type, NULL));
+}
+
+/* Whether el has the attribute name: wv_el_get_attr answers with the default it is given when it has none. */
+static bool attr_present(const wv_element* el, const char* name)
+{
+	static const char absent[] = "";
+	return wv_el_get_attr(el, name, absent) != absent;
 }
 
 static void parse_stream(wv_scanner* sc, wv_parser* p)
@@ -1244,19 +1361,27 @@ static void parse_stream(wv_scanner* sc, wv_parser* p)
 		{
 			/* Markup declarations not modelled arrive as "!name". */
 			const char* tag = wv_scanner_tag(sc);
+			p->attr_target = NULL;
+			p->attr_merge = false;
 			if (tag[0] && tag[0] != '!')
 			{
-				parse_tag_start(p, tag);
+				p->attr_target = parse_tag_start(p, tag);
 			}
 			break;
 		}
 		case WV_TT_TAG_END_EMPTY:
-		case WV_TT_TAG_END: parse_tag_end(p, wv_scanner_tag(sc)); break;
+		case WV_TT_TAG_END:
+			p->attr_target = NULL;
+			parse_tag_end(p, wv_scanner_tag(sc));
+			break;
 		case WV_TT_ATTR:
-			if (p->stack.len)
+			if (p->attr_target != NULL)
 			{
 				const char* name = wv_scanner_attr(sc);
-				wv_el_set_attr(WV_BACK(&p->stack), name, strlen(name), sc->value, sc->value_len);
+				if (!p->attr_merge || !attr_present(p->attr_target, name))
+				{
+					wv_el_set_attr(p->attr_target, name, strlen(name), sc->value, sc->value_len);
+				}
 			}
 			break;
 		case WV_TT_WORD: parse_word(p, sc->value, sc->value_len); break;
@@ -1406,7 +1531,7 @@ static void request(wv_document* doc, wv_resource_kind kind, const char* url, co
 	}
 	if (!doc->host->load_resource(doc->host->ctx, doc, index, kind, wv_s(url)))
 	{
-		wv_document_resource_arrived(doc, index, false, (dd_string){0}, NULL);
+		wv_document_resource_arrived(doc, index, false, (dd_string){0}, (dd_string){0}, NULL);
 	}
 }
 
@@ -1429,7 +1554,8 @@ static void request_restyle(wv_document* doc)
 	}
 }
 
-void wv_document_resource_arrived(wv_document* doc, uint32_t request_index, bool ok, dd_string text, wv_image* image)
+void wv_document_resource_arrived(wv_document* doc, uint32_t request_index, bool ok, dd_string url, dd_string text,
+                                  wv_image* image)
 {
 	if (request_index >= doc->requests.len || doc->requests.p[request_index].answered)
 	{
@@ -1456,9 +1582,16 @@ void wv_document_resource_arrived(wv_document* doc, uint32_t request_index, bool
 			finished(doc, r.kind, r.url, false);
 			return;
 		}
-		diag(doc, "Stylesheet downloaded: %zu bytes: %s", text.len, r.url);
+		/* Its own relative URLs and @imports resolve against where it came from, past any redirect. */
+		const char* base = url.len != 0 ? dup_s(&doc->arena, url) : r.url;
+		if (base == wv_empty)
+		{
+			finished(doc, r.kind, r.url, false);
+			return;
+		}
+		diag(doc, "Stylesheet downloaded: %zu bytes: %s", text.len, base);
 		const uint32_t before = doc->css.selectors.len;
-		wv_css_parse(&doc->css, doc, css, r.url, wv_media_list_parse(&doc->arena, r.media, r.outer), r.sheet);
+		wv_css_parse(&doc->css, doc, css, base, wv_media_list_parse(&doc->arena, r.media, r.outer), r.sheet);
 		wv_css_sort(&doc->css, &doc->arena);
 		diag(doc, "Stylesheet parsed: %u selectors added, %u total: %s", (unsigned)(doc->css.selectors.len - before),
 		     (unsigned)doc->css.selectors.len, r.url);

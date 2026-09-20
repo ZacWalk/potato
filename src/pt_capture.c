@@ -32,27 +32,6 @@ static void print_buf(const char* s)
 	write_stdout(dd_string_cstr(s));
 }
 
-static dd_string read_file_bytes(dd_string path, dd_arena* out)
-{
-	size_t size = 0;
-	if (sys_file_read_all(path, dd_slice_u8_make(NULL, 0), &size, NULL) != DD_TOO_SMALL || size == 0)
-	{
-		return dd_string_make(NULL, 0);
-	}
-	uint8_t* buf = (uint8_t*)dd_arena_alloc_uninit(out, size + 1, 1);
-	if (buf == NULL)
-	{
-		return dd_string_make(NULL, 0);
-	}
-	size_t got = 0;
-	if (sys_file_read_all(path, dd_slice_u8_make(buf, size), &got, NULL) != DD_OK || got == 0)
-	{
-		return dd_string_make(NULL, 0);
-	}
-	buf[got] = 0;
-	return dd_string_make(buf, got);
-}
-
 dd_string pt_preview_path(dd_string png_path, dd_arena* out)
 {
 	size_t sep = SIZE_MAX;
@@ -140,8 +119,8 @@ int pt_run_layout(dd_string path, int32_t width, int32_t height, int32_t repeats
 	dd_arena_init_growable(&arena, alloc, 256 * 1024);
 
 	const dd_string full = pt_absolute_file_path(path, &arena);
-	const dd_string html = read_file_bytes(full, &arena);
-	if (html.len == 0)
+	dd_string html = dd_string_make(NULL, 0);
+	if (pt_read_local_file(full, PT_MAX_DOCUMENT_BYTES, &arena, &html) != DD_OK)
 	{
 		(void)snprintf(msg, sizeof msg, "Layout: cannot read %.*s\n", (int)path.len,
 		               path.p != NULL ? (const char*)path.p : "");
@@ -330,12 +309,17 @@ int pt_run_capture(const pt_capture_options* options)
 		const dd_view_u8 body = web_response_body(resp);
 		bytes = dd_string_make(body.p, body.len);
 		content_type = web_response_content_type(resp);
+		/* Plain text is shown as text, as the window shows it, never parsed as markup. */
+		if (pt_is_plain_text(content_type))
+		{
+			bytes = pt_plain_text_page(bytes, content_type, &arena);
+			content_type = dd_string_cstr("text/html; charset=utf-8");
+		}
 	}
 	else
 	{
 		const dd_string full = pt_absolute_file_path(options->source, &arena);
-		bytes = read_file_bytes(full, &arena);
-		if (bytes.len == 0)
+		if (pt_read_local_file(full, PT_MAX_DOCUMENT_BYTES, &arena, &bytes) != DD_OK)
 		{
 			(void)snprintf(msg, sizeof msg, "Render: cannot read %.*s\n", (int)options->source.len,
 			               (const char*)options->source.p);
@@ -345,6 +329,11 @@ int pt_run_capture(const pt_capture_options* options)
 		}
 		/* The file is the base, as when the window opens it, so its relative stylesheets and images load. */
 		url = full;
+		if (pt_is_text_file_path(full))
+		{
+			bytes = pt_plain_text_page(bytes, dd_string_make(NULL, 0), &arena);
+			content_type = dd_string_cstr("text/html; charset=utf-8");
+		}
 	}
 
 	pt_capture_view cv;

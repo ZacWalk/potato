@@ -64,6 +64,7 @@ its agent tools are in [mcp.md](mcp.md), its commands and rules in [AGENTS.md](.
   the document.
 - **Requests**: each stylesheet or image a document asks for is a request in `arena`, named by its index and
   answered once; a second answer, or one for an index the document never made, is dropped and its image released.
+  An answer names where it came from after redirects, and a stylesheet's own URLs and imports resolve against that.
   The `images` map holds null for an image on its way, so each URL is asked for once.
 - **Images**: a `wv_image` is a record from the allocator that owns its pixels: a decoded `pf_image_block`, or an
   SVG's stand-in, a grey box crossed at the size the SVG names (300 by 150 if none, at most 2048 a side). It is put in
@@ -102,7 +103,7 @@ What crosses ([platform.md](../../libdesktop/docs/platform.md#posted-work)):
   into one block (`pt_page_done_header`) and hands it to the page view with `pf_post_block`
   ([memory.md](../../dd/docs/memory.md#packed-blocks)). `handle_page_done_post` checks the block and drops it unless
   its token is the current `load_token`, which changes whenever the previous download is stopped
-  ([threads.md](../../dd/docs/threads.md#currency)). A body past 64 MiB or a response whose address, type or body
+  ([threads.md](../../dd/docs/threads.md#currency)). A body past `PT_MAX_DOCUMENT_BYTES` (64 MiB) or a response whose address, type or body
   could not be kept comes as an error instead. A block that cannot be made becomes a `PT_POST_PAGE_FAILED` post of
   the token alone, which ends the load as a failed page. A block or token the platform refuses is parked in
   `g_page_parked`, under its own lock, and
@@ -113,7 +114,8 @@ What crosses ([platform.md](../../libdesktop/docs/platform.md#posted-work)):
   end.
 - **A resource** is a job in one of `g_host.jobs`' 512 slots, named by a ticket: its slot and the generation the
   slot was taken with. `host_load_resource` gives the job its own copy of the address; a web address is fetched by the
-  resources' session, whose callbacks write the response into the job's scratch file and hand a whole response under
+  resources' session, whose callbacks keep the address its redirects led to, write the response into the job's
+  scratch file and hand a whole response under
   400 to the decode strand, while a local file or a `data:` URL goes to the strand at once. The strand takes the
   job's address and file under the lock, reads and decodes outside it into memory of its own (a stylesheet's text,
   or an image with no texture), and gives the job what it made only while the ticket still names a job being
@@ -124,6 +126,8 @@ What crosses ([platform.md](../../libdesktop/docs/platform.md#posted-work)):
   ticket's.
 - **Local files and `data:` URLs** are answered from a post too, never from inside `load_resource`: `wv.h` forbids
   that, since the cascade asks for stylesheets as it walks and an answer would change the sheets under it.
+  `host_load_resource` refuses a local path from a web document, and one `PT_URL_CAP` bytes or more, as a failed
+  resource: a web page reads no file of this machine.
 - **Nothing waits on a post**: a post refused, as with no run, or dropped leaves its job ready. While any request is
   outstanding the page view's timer (`PT_TIMER_RESOURCES`, every 250 ms) answers up to 16 ready jobs a sweep
   (`pt_host_deliver_resources`). A request made while every slot is taken waits, in order, in `g_host.deferred` for
@@ -152,8 +156,8 @@ strand's tasks after the run, and `pt_host_shutdown` frees what no document took
 
 **Traps**:
 
-- A local page, unlike its resources, is read on the UI thread (`read_file_arena` in `load_url`), so a large one holds
-  the loop up.
+- A local page, unlike its resources, is read on the UI thread (`pt_read_local_file` in `load_url`, at most
+  `PT_MAX_DOCUMENT_BYTES`), so a large one holds the loop up.
 - The strand's queue holds 512 decodes; a stale one, for a job already cancelled, still takes a place until the
   strand reaches it, and a decode the full queue refuses is done on the UI thread.
 
@@ -222,15 +226,28 @@ strand's tasks after the run, and `pt_host_shutdown` frees what no document took
 
 - **`load_url`** starts every load. It moves `load_token` on and stops the page's download, then:
   - `res://test.htm` and `about:blank` show the start page embedded in the executable;
-  - a path or `file:` address is read on the UI thread and shown at once, a `.txt` file as plain text;
+  - a path or `file:` address is read on the UI thread (`pt_read_local_file`, at most `PT_MAX_DOCUMENT_BYTES`) and
+    shown at once, a `.txt` file as plain text; a file that cannot be read shows an error page;
   - a web address starts the page's download, unless an agent session lacks the network permission;
   - anything else, and a folder, shows an error page, made in place and shown at once.
 - **A page that lands** takes the address it landed on, after redirects, as the current address and the history
-  entry's. An error or an empty body shows the error as plain text; a plain-text type is shown as plain text. The
-  HTTP status is not read, so an error status shows the server's body.
-- **History**: `pt_navigate` resolves a link's address against the page's, keeps the scroll position in the current
-  entry (`remember_scroll`), drops the entries ahead, and adds one unless it repeats the current; at 256 the oldest
-  goes. Back and forward keep the position too and move along the entries.
+  entry's, and the address bar follows (`pt_page_landed`). A redirect whose address is `PT_URL_CAP` bytes or more fails
+  the load as the address it asked for, which stays both. A failed load keeps the address it asked for in both too, so
+  Back and Forward still go to the pages beside it. An error or an empty body shows the error as plain text; a
+  plain-text type is shown as plain text. The HTTP status is not read, so an error status shows the server's body.
+- **History**: `pt_navigate` resolves a link's address against the page's and copies it into the scratch arena before
+  anything moves, since the address may be one of the history's own entries. It keeps the scroll position in the
+  current entry (`remember_scroll`), drops the entries ahead, and adds one unless it repeats the current; at 256 the
+  oldest goes. An address of `PT_URL_CAP` bytes or more is refused before the history changes. Back, forward and reload
+  copy their entry's address the same way (`move_in_history`), and back and forward keep the position too.
+- **Addresses** are kept whole or not at all: `pt_url_copy` is the one copy into a `PT_URL_CAP` buffer, and it leaves
+  its destination as it was when the address does not fit. The current address is set by `set_current_url`, which
+  empties it rather than cutting it short.
+- **File URLs** decode once. `file_url_to_path` cuts the query and fragment before it decodes, so `%23` is a `#` in a
+  name and only a literal `#` starts the fragment. A local target that has a `#`, a `?` or a query is written as a
+  file URL with those escaped (`local_target`), so its delimiters stay its own; any other is a plain path.
+- **Policy**: a web page follows only web addresses, from a link or `click_link` (`pt_page_may_open`), and reads no
+  local file as a resource (`host_load_resource`).
 - **`show_url`** follows each of them. While a document is shown and no page is loading, an address in the same
   document scrolls in place when it has a fragment or comes from back or forward: to the entry's position, or else to
   the anchor. Anything else loads, and back and forward restore the entry's position once it lands. `pt_reload`
@@ -291,6 +308,7 @@ loop, prints to the console and returns its exit code, 0 for success.
 | Fonts and text | `pt_host.c`: `host_create_font`, `zoomed_face`, `host_text_width`, `dev_draw_text` |
 | Images | `pt_host.c`: `struct wv_image`, `make_image_from_block`, `pt_release_image` |
 | Page layout and paint | `pt_page.c`: `pt_page_do_layout`, `pt_page_paint`, `apply_anchor`, `page_wv_callbacks` |
-| Navigation | `pt_app.c`: `pt_navigate`, `show_url`, `pt_go_back`, `pt_reload` |
+| Navigation | `pt_app.c`: `pt_navigate`, `show_url`, `move_in_history`, `pt_go_back`, `pt_reload`, `pt_page_landed`, `set_current_url` |
+| URLs and local files | `pt_url.c`: `pt_url_copy`, `pt_resolve_url`, `file_url_to_path`, `local_target`, `pt_read_local_file`; `pt_page.c`: `pt_page_may_open`, `follow_open_link` |
 | Console modes | `pt_capture.c`: `pt_run_layout`, `pt_run_capture`; `pt_app.c`: `pt_run_self_test`, `pt_eval_tick` |
 | Switches | `pt_app.c`: `pt_parse_options` |

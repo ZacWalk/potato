@@ -71,13 +71,14 @@ Each needs the window, and its input schema, from `tools/list`, is its reference
 "No page is loaded." where there is no document.
 
 - **`navigate`** opens `url` as the address bar would: a URL, a bare host name, `res://test.htm` or a local file, with
-  or without a fragment. A folder or a missing file fails before anything opens. It waits up to `wait_s` seconds (20;
+  or without a fragment. A folder, a missing file, or an address of 4096 bytes or more fails before anything opens, and
+  the history stays as it was. It waits up to `wait_s` seconds (20;
   at most 60) until the page and the stylesheets and pictures it asks for have loaded, and answers with
   [the view](#the-view) and `settled`, false where the time ran out.
 - **`click_link`** follows a link by `text` - the first visible link whose text holds it, scrolled a third of the way
   down and clicked on its first word through the pointer - or by `href`, which wins where both are given, resolved
-  against the page's address. It fails where no visible link holds `text`, and otherwise waits and answers as
-  `navigate` does.
+  against the page's address. It fails where no visible link holds `text`, where a web page's `href` is not a web
+  address, or where the address is 4096 bytes or more; otherwise it waits and answers as `navigate` does.
 - **`page_text`** answers with the page's visible text, leaving out scripts, styles, comments, the title and what
   `display: none` hides. It counts characters, code points, so a slice never splits one: from `offset` (0), at most
   `max_chars` (12000; from 100 to 100000). An offset at or beyond the end returns empty `text` and `more: false`.

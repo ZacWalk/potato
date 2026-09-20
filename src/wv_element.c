@@ -1862,7 +1862,8 @@ int wv_el_list_item_ordinal(const wv_element* el)
 			}
 		}
 	}
-	n -= step;
+	/* n is the number the next item takes, held at the ends of int rather than overflowing past them. */
+	int last = wv_add_sat(n, -step);
 	for (uint32_t i = 0; i < list->children.len; i++)
 	{
 		const wv_element* sibling = list->children.p[i];
@@ -1871,13 +1872,14 @@ int wv_el_list_item_ordinal(const wv_element* el)
 			continue;
 		}
 		const char* value = wv_el_get_attr(sibling, "value", wv_empty);
-		n = value[0] ? wv_stoi(value, n + step) : n + step;
+		last = value[0] ? wv_stoi(value, n) : n;
 		if (sibling == el)
 		{
 			break;
 		}
+		n = wv_add_sat(last, step);
 	}
-	return n;
+	return last;
 }
 
 /* Bijective numbering: a, b, ... z, aa, ab ... with these digits. */

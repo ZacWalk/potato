@@ -98,19 +98,58 @@ static int min_content_width(const wv_box* root)
 	return content_width + wv_box_cm_left(root) + wv_box_cm_right(root);
 }
 
+/* The least height a column's item shrinks to, edges included: its min-height, or, when that is auto and the item has
+   no height of its own and clips nothing, the height of its content. measured: the item is already laid out. */
+static int column_min_height(wv_box* item, int max_width, bool measured)
+{
+	const wv_computed* cs = item->css;
+	const bool automatic = wv_length_is_predefined(&cs->min_height);
+	if (automatic && (cs->overflow != WV_OVERFLOW_VISIBLE || !wv_length_is_predefined(&cs->height)))
+	{
+		return 0;
+	}
+	if (!measured)
+	{
+		(void)wv_box_render(item, 0, 0, max_width, false);
+	}
+	if (automatic)
+	{
+		return wv_box_height(item);
+	}
+	int limit = 0;
+	return wv_box_height_limit(item, &cs->min_height, &limit)
+	           ? wv_add_sat(limit, wv_box_cm_top(item) + wv_box_cm_bottom(item))
+	           : 0;
+}
+
+/* amount * factor / total, the share of a line's free space or deficit that factor takes. In float, as it always
+   was, while that stays finite; in double when a huge flex factor overflows it, where infinity over infinity would
+   be NaN. */
+static int flex_share(int amount, float factor, float total, double factor_d, double total_d)
+{
+	const float f = (float)amount * factor / total;
+	if (isfinite(total) && isfinite(f))
+	{
+		return wv_px_d((double)f);
+	}
+	return wv_px_d((double)amount * factor_d / total_d);
+}
+
 static void shrink_line(flex_item* items, const flex_line* line, int deficit)
 {
 	while (deficit > 0)
 	{
 		float total_shrink = 0;
+		double total_shrink_d = 0.0;
 		for (int i = line->start; i < line->end; i++)
 		{
 			if (items[i].final_main > items[i].min_main)
 			{
 				total_shrink += items[i].shrink * (float)items[i].base_size;
+				total_shrink_d += (double)items[i].shrink * (double)items[i].base_size;
 			}
 		}
-		if (total_shrink <= 0)
+		if (!(total_shrink_d > 0.0))
 		{
 			break;
 		}
@@ -122,7 +161,9 @@ static void shrink_line(flex_item* items, const flex_line* line, int deficit)
 				continue;
 			}
 			const float scaled_shrink = items[i].shrink * (float)items[i].base_size;
-			const int share = wv_max(1, (int)((float)deficit * scaled_shrink / total_shrink));
+			const double scaled_shrink_d = (double)items[i].shrink * (double)items[i].base_size;
+			const int share = wv_max(1,
+			                         flex_share(deficit, scaled_shrink, total_shrink, scaled_shrink_d, total_shrink_d));
 			const int shrink_amount = wv_min(share, items[i].final_main - items[i].min_main);
 			items[i].final_main -= shrink_amount;
 			removed += shrink_amount;
@@ -207,7 +248,7 @@ int wv_box_layout_flex(wv_box* b, int x, int y, int max_width)
 
 	if (!wv_length_is_predefined(&cs->max_width))
 	{
-		int mw = wv_length_calc_percent(&cs->max_width, parent_width);
+		int mw = wv_length_size(&cs->max_width, parent_width);
 		if (cs->box_sizing == WV_BOX_SIZING_BORDER_BOX)
 		{
 			mw -= edges_x;
@@ -226,6 +267,16 @@ int wv_box_layout_flex(wv_box* b, int x, int y, int max_width)
 	                        cs->flex_direction == WV_FLEX_DIRECTION_COLUMN_REVERSE;
 	const int gap = cs->flex_gap;
 
+	/* A row's main size is its width. A column's is its content height when that is definite: with none, there is no
+	   free space to share out, and the items keep their sizes. */
+	int column_height = 0;
+	int definite_height = 0;
+	if (!is_row && wv_box_get_predefined_height(b, &definite_height))
+	{
+		column_height = wv_max(0, definite_height);
+	}
+	const int container_main = is_row ? max_width : column_height;
+	const bool shares_space = is_row || column_height > 0;
 	const dd_arena_mark mark = dd_arena_save(scratch);
 	flex_items items = {0};
 	bool incomplete = false;
@@ -255,6 +306,7 @@ int wv_box_layout_flex(wv_box* b, int x, int y, int max_width)
 		fi.shrink = ccs->flex_shrink;
 
 		/* The base size. */
+		bool measured = false;
 		if (!wv_length_is_predefined(&ccs->flex_basis) && wv_length_val(&ccs->flex_basis) > 0)
 		{
 			fi.base_size = wv_length_has_percent(&ccs->flex_basis) && is_row
@@ -265,16 +317,12 @@ int wv_box_layout_flex(wv_box* b, int x, int y, int max_width)
 		{
 			fi.base_size = wv_box_calc_width(child, max_width);
 		}
-		else if (!wv_length_is_predefined(&ccs->height) && !is_row)
-		{
-			fi.base_size = (int)wv_length_val(&ccs->height);
-		}
 		else
 		{
-			/* Laid out to measure its intrinsic size. */
+			/* Laid out to measure its intrinsic size, which a column item's own height and edges also decide. */
 			const int rendered = wv_box_render(child, 0, 0, is_row ? 0 : max_width, false);
-			fi.base_size = is_row ? wv_max(rendered, max_content_width(child))
-			                      : wv_box_height(child) + wv_box_cm_top(child) + wv_box_cm_bottom(child);
+			fi.base_size = is_row ? wv_max(rendered, max_content_width(child)) : wv_box_height(child);
+			measured = true;
 		}
 
 		fi.final_main = fi.base_size;
@@ -282,6 +330,10 @@ int wv_box_layout_flex(wv_box* b, int x, int y, int max_width)
 		if (is_row && wv_length_is_predefined(&ccs->min_width))
 		{
 			fi.min_main = min_content_width(child);
+		}
+		else if (!is_row)
+		{
+			fi.min_main = column_min_height(child, max_width, measured);
 		}
 		if (!WV_PUSH(scratch, &items, fi))
 		{
@@ -291,7 +343,6 @@ int wv_box_layout_flex(wv_box* b, int x, int y, int max_width)
 
 	/* The items wrapped into lines. */
 	flex_lines lines = {0};
-	const int container_main = is_row ? max_width : 0;
 	const int count = (int)items.len;
 
 	if (cs->flex_wrap == WV_FLEX_WRAP_NOWRAP || container_main <= 0)
@@ -299,9 +350,9 @@ int wv_box_layout_flex(wv_box* b, int x, int y, int max_width)
 		int total = 0;
 		for (int i = 0; i < count; i++)
 		{
-			total += items.p[i].base_size;
+			total = wv_add_sat(total, items.p[i].base_size);
 		}
-		total += gap * wv_max(0, count - 1);
+		total = wv_add_sat(total, wv_px_d((double)gap * (double)wv_max(0, count - 1)));
 		if (!add_line(scratch, &lines, 0, count, total))
 		{
 			incomplete = true;
@@ -314,7 +365,7 @@ int wv_box_layout_flex(wv_box* b, int x, int y, int max_width)
 		for (int i = 0; i < count; i++)
 		{
 			const int g = i > line_start ? gap : 0;
-			if (current_main + g + items.p[i].base_size > container_main && i > line_start)
+			if (wv_add_sat(wv_add_sat(current_main, g), items.p[i].base_size) > container_main && i > line_start)
 			{
 				if (!add_line(scratch, &lines, line_start, i, current_main))
 				{
@@ -325,7 +376,7 @@ int wv_box_layout_flex(wv_box* b, int x, int y, int max_width)
 			}
 			else
 			{
-				current_main += g + items.p[i].base_size;
+				current_main = wv_add_sat(wv_add_sat(current_main, g), items.p[i].base_size);
 			}
 		}
 		if (!add_line(scratch, &lines, line_start, count, current_main))
@@ -339,23 +390,26 @@ int wv_box_layout_flex(wv_box* b, int x, int y, int max_width)
 	}
 
 	/* Grown and shrunk. */
-	for (uint32_t l = 0; l < lines.len; l++)
+	for (uint32_t l = 0; shares_space && l < lines.len; l++)
 	{
 		const flex_line* line = &lines.p[l];
 		const int free_space = container_main - line->total_main;
 		if (free_space > 0)
 		{
 			float total_grow = 0;
+			double total_grow_d = 0.0;
 			for (int i = line->start; i < line->end; i++)
 			{
 				total_grow += items.p[i].grow;
+				total_grow_d += (double)items.p[i].grow;
 			}
-			if (total_grow > 0)
+			if (total_grow_d > 0.0)
 			{
 				for (int i = line->start; i < line->end; i++)
 				{
-					items.p[i].final_main = items.p[i].base_size +
-					                        (int)((float)free_space * items.p[i].grow / total_grow);
+					items.p[i].final_main = wv_add_sat(items.p[i].base_size,
+					                                   flex_share(free_space, items.p[i].grow, total_grow,
+					                                              (double)items.p[i].grow, total_grow_d));
 				}
 			}
 		}
@@ -383,6 +437,12 @@ int wv_box_layout_flex(wv_box* b, int x, int y, int max_width)
 		else
 		{
 			(void)wv_box_render(item->el, 0, 0, max_width, false);
+			/* In a column whose height is shared out, an item takes the main size it was given. */
+			if (shares_space)
+			{
+				item->el->pos.height = wv_max(0,
+				                              item->final_main - wv_box_cm_top(item->el) - wv_box_cm_bottom(item->el));
+			}
 			item->cross_size = wv_box_width(item->el);
 		}
 	}
@@ -504,25 +564,18 @@ int wv_box_layout_flex(wv_box* b, int x, int y, int max_width)
 	dd_arena_restore(scratch, mark);
 
 	/* min-height, max-height and height. */
-	if (!wv_length_is_predefined(&cs->min_height))
+	int limit = 0;
+	if (wv_box_height_limit(b, &cs->min_height, &limit) && b->pos.height < limit)
 	{
-		const int min_h = wv_length_calc_percent(&cs->min_height, 0);
-		if (b->pos.height < min_h)
-		{
-			b->pos.height = min_h;
-		}
+		b->pos.height = limit;
 	}
-	if (!wv_length_is_predefined(&cs->max_height))
+	if (wv_box_height_limit(b, &cs->max_height, &limit) && b->pos.height > limit)
 	{
-		const int max_h = wv_length_calc_percent(&cs->max_height, 0);
-		if (b->pos.height > max_h)
-		{
-			b->pos.height = max_h;
-		}
+		b->pos.height = limit;
 	}
-	if (!wv_length_is_predefined(&cs->height))
+	if (wv_box_get_predefined_height(b, &definite_height))
 	{
-		b->pos.height = wv_length_calc_percent(&cs->height, 0);
+		b->pos.height = definite_height;
 	}
 
 	wv_box_calc_outlines(b, parent_width);

@@ -59,7 +59,9 @@ enum
 	PT_URL_CAP = 4096,
 	PT_TITLE_CAP = 512,
 	PT_FIND_CAP = 256,
-	PT_EVAL_STEPS_CAP = 64
+	PT_EVAL_STEPS_CAP = 64,
+	/* The most of a document a page download or a local file holds: a larger one fails rather than growing without end. */
+	PT_MAX_DOCUMENT_BYTES = 64 * 1024 * 1024
 };
 
 /* Code points of FluentSystemIcons-Resizable.ttf embedded in src\res\. */
@@ -354,6 +356,9 @@ extern const pt_bookmark pt_bookmarks[PT_BOOKMARK_COUNT];
 extern const int32_t pt_zoom_levels[PT_ZOOM_COUNT];
 
 bool pt_is_web_url(dd_string url);
+bool pt_is_file_url(dd_string url);
+/* The path a file URL names, decoded once, with its query and fragment left off; empty when url is not a file URL. */
+dd_string pt_file_url_path(dd_string url, dd_arena* out);
 bool pt_has_scheme(dd_string text);
 bool pt_is_switch(dd_string arg);
 bool pt_same_document(dd_string a, dd_string b);
@@ -363,7 +368,17 @@ dd_string pt_percent_decode(dd_string text, dd_arena* out);
 void pt_split_fragment(dd_string url, dd_string* out_doc, dd_string* out_fragment);
 dd_string pt_redirected_url(dd_string asked, dd_string landed, dd_arena* out);
 dd_string pt_resolve_url(dd_string base, dd_string rel, dd_arena* out);
+/* Copies url, NUL-terminated, into a PT_URL_CAP buffer. An address is kept whole or not at all: false, with dst as it
+   was, when it does not fit. */
+bool pt_url_copy(char dst[PT_URL_CAP], dd_string url);
+/* Reads the file at path whole into out, at most max_bytes long. An empty file is DD_OK with no bytes; any failure is
+   its status, never an empty file. */
+dd_status pt_read_local_file(dd_string path, size_t max_bytes, dd_arena* out, dd_string* bytes);
 dd_string pt_absolute_file_path(dd_string value, dd_arena* out);
+bool pt_is_text_file_path(dd_string path);
+/* Whether opening value, a file URL or path, would reach another machine: file://host/ or, on Windows, a UNC or
+   device path. Without the network tier such a path is not opened. */
+bool pt_is_remote_file_path(dd_string value);
 dd_string pt_typed_url(dd_string text, dd_arena* out);
 dd_string pt_html_escape(dd_string text, dd_arena* out);
 dd_string pt_plain_text_page(dd_string bytes, dd_string content_type, dd_arena* out);
@@ -477,6 +492,8 @@ bool pt_page_click_link(pt_page_state* p, dd_string text);
 void pt_page_scroll_by_reader(pt_page_state* p, int32_t y);
 void pt_page_scroll_to_anchor(pt_page_state* p, dd_string anchor);
 void pt_page_scroll_to_position(pt_page_state* p, int32_t y);
+/* Whether the page may follow link, an address resolved against it: a web page follows only web addresses. */
+bool pt_page_may_open(const pt_page_state* p, dd_string link);
 
 typedef struct pt_heading
 {
@@ -567,7 +584,12 @@ void pt_parse_options(dd_view_string args, pt_options* out);
 bool pt_unseen_run(int argc, char** argv);
 int pt_run_self_test(bool network);
 
-void pt_navigate(dd_string url, bool relative_to_page);
+/* Opens url as a navigation: relative_to_page resolves it against the page's address first. False, with nothing
+   changed, when the address does not fit PT_URL_CAP. The url may point into the history: it is copied before anything
+   moves. */
+bool pt_navigate(dd_string url, bool relative_to_page);
+/* Records where a page asked for as asked has landed, after redirects. */
+void pt_page_landed(dd_string asked, dd_string landed);
 void pt_navigate_typed(dd_string text);
 void pt_reload(void);
 void pt_go_back(void);

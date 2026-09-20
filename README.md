@@ -81,7 +81,14 @@ The engine does not support:
 - SVG: an SVG image is a plain frame of its size, and as a CSS background not drawn at all;
 - `background-repeat`: a background image is drawn once, never repeated across its box;
 - masks: an element painted through `mask-image` shows no background at all;
-- video and audio: a `<video>` shows its poster frame.
+- video and audio: a `<video>` shows its poster frame;
+- CSS numbers with an exponent (`1e3px`) or an unknown unit, and a `calc()` that uses one: the value falls back to the
+  property's default;
+- a column flex item's automatic minimum height (`min-height: auto`);
+- HTML's adoption agency algorithm: a misnested formatting tag such as `<b><p></b></p>` is not repaired, and a stray
+  `</p>` makes no empty paragraph;
+- named character references without a `;`: any name in the table decodes, where HTML decodes only the legacy names, and
+  this holds in attribute values too.
 
 A page is drawn before its external stylesheets arrive and again after, so it flashes unstyled while they load.
 
@@ -94,7 +101,9 @@ The browser:
   old page on screen until the new one arrives;
 - has no right-click menu on the page;
 - suggests, in the address bar, the pages visited and then the bookmarks whose addresses hold the text typed, as it
-  is typed or on `Down`; with the page's own address in the bar they usually list only that address.
+  is typed or on `Down`; with the page's own address in the bar they usually list only that address;
+- resolves a relative link on a page opened from a plain path that has a `#` against the part before the `#`: open
+  such a file by its `file:` address, with the `#` written `%23`.
 
 ## Building
 

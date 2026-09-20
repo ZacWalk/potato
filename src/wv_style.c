@@ -229,9 +229,11 @@ wv_value wv_parse_css_value(wv_prop id, const char* declared)
 	case WV_PROP_FLEX_GROW:
 	case WV_PROP_FLEX_SHRINK: number = true; break;
 	case WV_PROP_Z_INDEX:
-		/* auto is the integer 0, as wv_stoi reads it. */
+		/* auto is the integer 0, as wv_stoi reads it. The integer is kept exactly in keyword: a float cannot hold
+		   every int, and the stacking order compares them. */
 		value.type = WV_VALUE_NUMBER;
-		value.number = (float)wv_stoi(text, 0);
+		value.keyword = wv_stoi(text, 0);
+		value.number = (float)value.keyword;
 		return value;
 	case WV_PROP_DISPLAY:
 		value.type = WV_VALUE_KEYWORD;
@@ -311,11 +313,11 @@ wv_value wv_parse_css_value(wv_prop id, const char* declared)
 		}
 		else
 		{
-			const int weight = wv_stoi(text, 0);
-			if (weight > 0)
+			float weight = 0.0f;
+			if (wv_css_parse_number(text, strlen(text), &weight) && weight >= 1.0f)
 			{
 				value.type = WV_VALUE_NUMBER;
-				value.number = (float)wv_clamp(weight, 1, 1000);
+				value.number = (float)wv_clamp((int)weight, 1, 1000);
 			}
 		}
 		return value;
@@ -375,8 +377,10 @@ wv_value wv_parse_css_value(wv_prop id, const char* declared)
 	}
 	else if (number)
 	{
-		value.type = WV_VALUE_NUMBER;
-		value.number = wv_stof(text, 0);
+		if (wv_css_parse_number(text, strlen(text), &value.number))
+		{
+			value.type = WV_VALUE_NUMBER;
+		}
 	}
 	return value;
 }
@@ -1290,8 +1294,8 @@ static bool media_length(const char* text, float* px)
 	switch (length.units)
 	{
 	case WV_CSS_UNITS_NONE:
-		/* An unknown unit reads as none too, after the number. */
-		if (strspn(text, "0123456789.+-") != strlen(text) || value != 0)
+		/* Only 0 is a length without a unit. */
+		if (value != 0)
 		{
 			return false;
 		}
@@ -1318,16 +1322,23 @@ static bool media_length(const char* text, float* px)
 }
 
 /* "16/9", "16 / 9" or "1.78". */
-static bool media_ratio(dd_arena* a, view text, float* ratio)
+static bool media_ratio(view text, float* ratio)
 {
 	const size_t slash = view_find(text, '/');
 	const view num = trim_media(view_of(text.p, slash == WV_NPOS ? text.n : slash));
-	const float numerator = wv_stof(wv_strndup(a, num.p, num.n), -1.0f);
+	float numerator = 0.0f;
 	float denominator = 1.0f;
+	if (!wv_css_parse_number(num.p, num.n, &numerator))
+	{
+		return false;
+	}
 	if (slash != WV_NPOS)
 	{
 		const view den = trim_media(view_of(text.p + slash + 1, text.n - slash - 1));
-		denominator = wv_stof(wv_strndup(a, den.p, den.n), -1.0f);
+		if (!wv_css_parse_number(den.p, den.n, &denominator))
+		{
+			return false;
+		}
 	}
 	if (numerator < 0 || denominator <= 0)
 	{
@@ -1340,21 +1351,23 @@ static bool media_ratio(dd_arena* a, view text, float* ratio)
 /* "2dppx", "2x", "192dpi" or "75dpcm", in dots per CSS inch. */
 static bool media_resolution(const char* value, float* dpi)
 {
-	char* end = NULL;
-	const float number = strtof(value, &end);
-	if (end == value)
+	const size_t len = strlen(value);
+	size_t pos = 0;
+	float number = 0.0f;
+	if (!wv_css_scan_number(value, len, &pos, &number))
 	{
 		return false;
 	}
-	if (wv_ieq(end, "dpi"))
+	const char* unit = value + pos;
+	if (wv_ieq(unit, "dpi"))
 	{
 		*dpi = number;
 	}
-	else if (wv_ieq(end, "dpcm"))
+	else if (wv_ieq(unit, "dpcm"))
 	{
 		*dpi = number * 2.54f;
 	}
-	else if (wv_ieq(end, "dppx") || wv_ieq(end, "x"))
+	else if (wv_ieq(unit, "dppx") || wv_ieq(unit, "x"))
 	{
 		*dpi = number * 96.0f;
 	}
@@ -1387,17 +1400,12 @@ static bool media_value(dd_arena* a, wv_media_expr* expr, view text)
 	switch (expr->feature)
 	{
 	case WV_MEDIA_FEATURE_ASPECT_RATIO:
-	case WV_MEDIA_FEATURE_DEVICE_ASPECT_RATIO: return media_ratio(a, value, &expr->number);
+	case WV_MEDIA_FEATURE_DEVICE_ASPECT_RATIO: return media_ratio(value, &expr->number);
 	case WV_MEDIA_FEATURE_RESOLUTION: return media_resolution(s, &expr->number);
 	case WV_MEDIA_FEATURE_COLOR:
 	case WV_MEDIA_FEATURE_COLOR_INDEX:
 	case WV_MEDIA_FEATURE_MONOCHROME:
-	case WV_MEDIA_FEATURE_GRID:
-	{
-		char* end = NULL;
-		expr->number = strtof(s, &end);
-		return end != s && *end == 0;
-	}
+	case WV_MEDIA_FEATURE_GRID: return wv_css_parse_number(s, value.n, &expr->number);
 	case WV_MEDIA_FEATURE_WIDTH:
 	case WV_MEDIA_FEATURE_HEIGHT:
 	case WV_MEDIA_FEATURE_DEVICE_WIDTH:
@@ -3155,69 +3163,80 @@ void wv_renderer_draw_marker(wv_renderer* r, const wv_list_marker* marker)
 	release_clip(r);
 }
 
-static void draw_img_bg(wv_renderer* r, const wv_image* img, wv_pos draw_pos, wv_pos pos, wv_background_repeat repeat)
+/* Tiles drawn for one background at most: a tiny image repeated over a huge box would otherwise make millions of
+   draws. */
+enum
 {
-	if (!img)
-	{
-		return;
-	}
-	const wv_size dim = wv_image_size(img);
-	const int w = dim.width;
-	const int h = dim.height;
-	if (w <= 0 || h <= 0)
-	{
-		return;
-	}
+	WV_MAX_BACKGROUND_TILES = 1 << 16
+};
 
-	const wv_device* dc = r->dc;
-	dc->push_clip(dc->ctx, draw_pos);
-	switch (repeat)
+/* The first tile edge at or before lo, on the grid of tiles of size step through origin. */
+static int64_t tile_start(int64_t origin, int64_t step, int64_t lo)
+{
+	int64_t k = (lo - origin) / step;
+	if (origin + k * step > lo)
 	{
-	case WV_BACKGROUND_REPEAT_NO_REPEAT: dc->draw_image(dc->ctx, img, pos_of(pos.x, pos.y, w, h)); break;
-	case WV_BACKGROUND_REPEAT_REPEAT_X:
-		for (int x = wv_pos_left(pos); x < wv_pos_right(pos); x += w)
-		{
-			dc->draw_image(dc->ctx, img, pos_of(x, wv_pos_top(pos), w, h));
-		}
-		for (int x = wv_pos_left(pos) - w; x + w > wv_pos_left(draw_pos); x -= w)
-		{
-			dc->draw_image(dc->ctx, img, pos_of(x, wv_pos_top(pos), w, h));
-		}
-		break;
-	case WV_BACKGROUND_REPEAT_REPEAT_Y:
-		for (int y = wv_pos_top(pos); y < wv_pos_bottom(pos); y += h)
-		{
-			dc->draw_image(dc->ctx, img, pos_of(wv_pos_left(pos), y, w, h));
-		}
-		for (int y = wv_pos_top(pos) - h; y + h > wv_pos_top(draw_pos); y -= h)
-		{
-			dc->draw_image(dc->ctx, img, pos_of(wv_pos_left(pos), y, w, h));
-		}
-		break;
-	case WV_BACKGROUND_REPEAT_REPEAT:
-		for (int x = wv_pos_left(pos); x < wv_pos_right(pos); x += w)
-		{
-			for (int y = wv_pos_top(pos); y < wv_pos_bottom(pos); y += h)
-			{
-				dc->draw_image(dc->ctx, img, pos_of(x, y, w, h));
-			}
-		}
-		break;
+		--k;
 	}
-	dc->pop_clip(dc->ctx);
+	return origin + k * step;
+}
+
+/* The image at its painted size, at (bg->position_x, bg->position_y) and repeated as bg->repeat asks, across area
+   and no further: area is already clipped to. */
+static void draw_img_bg(wv_renderer* r, const wv_background_paint* bg, wv_pos area)
+{
+	const int w = bg->image_size.width;
+	const int h = bg->image_size.height;
+	if (w <= 0 || h <= 0 || area.width <= 0 || area.height <= 0)
+	{
+		return;
+	}
+	const bool repeat_x = bg->repeat == WV_BACKGROUND_REPEAT_REPEAT_X || bg->repeat == WV_BACKGROUND_REPEAT_REPEAT;
+	const bool repeat_y = bg->repeat == WV_BACKGROUND_REPEAT_REPEAT_Y || bg->repeat == WV_BACKGROUND_REPEAT_REPEAT;
+	const int64_t left = repeat_x ? tile_start(bg->position_x, w, area.x) : bg->position_x;
+	const int64_t top = repeat_y ? tile_start(bg->position_y, h, area.y) : bg->position_y;
+	const int64_t right = repeat_x ? (int64_t)area.x + area.width : left + 1;
+	const int64_t bottom = repeat_y ? (int64_t)area.y + area.height : top + 1;
+	const wv_device* dc = r->dc;
+	int32_t drawn = 0;
+	for (int64_t y = top; y < bottom; y += h)
+	{
+		for (int64_t x = left; x < right; x += w)
+		{
+			if (drawn++ == WV_MAX_BACKGROUND_TILES)
+			{
+				return;
+			}
+			dc->draw_image(dc->ctx, bg->image, pos_of((int)x, (int)y, w, h));
+		}
+	}
 }
 
 void wv_renderer_draw_background(wv_renderer* r, const wv_background_paint* bg)
 {
 	apply_clip(r);
+	/* The root's background is the canvas's, unclipped; any other is clipped to its background-clip box. */
+	const wv_pos paint_box = bg->is_root ? bg->border_box : bg->clip_box;
 	if (bg->color.alpha > 0)
 	{
-		wv_renderer_fill_rect(r, bg->border_box, bg->color);
+		wv_renderer_fill_rect(r, paint_box, bg->color);
 	}
 	if (bg->image)
 	{
-		const wv_pos pos = pos_of(bg->position_x, bg->position_y, bg->image_size.width, bg->image_size.height);
-		draw_img_bg(r, bg->image, pos, pos, bg->repeat);
+		/* Tiles are needed only where they can be seen. */
+		wv_pos area = paint_box;
+		if (r->visible != NULL)
+		{
+			const int64_t x0 = area.x > r->visible->x ? area.x : r->visible->x;
+			const int64_t y0 = area.y > r->visible->y ? area.y : r->visible->y;
+			const int64_t x1 = wv_min(wv_pos_right(area), wv_pos_right(*r->visible));
+			const int64_t y1 = wv_min(wv_pos_bottom(area), wv_pos_bottom(*r->visible));
+			area = pos_of((int)x0, (int)y0, x1 > x0 ? (int)(x1 - x0) : 0, y1 > y0 ? (int)(y1 - y0) : 0);
+		}
+		const wv_device* dc = r->dc;
+		dc->push_clip(dc->ctx, paint_box);
+		draw_img_bg(r, bg, area);
+		dc->pop_clip(dc->ctx);
 	}
 	release_clip(r);
 }

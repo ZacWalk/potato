@@ -95,6 +95,24 @@ static void scanner_entity_decoding(dd_test* t)
 	dd_arena_free(&a);
 }
 
+/* HTML's names are matched exactly, &lsaquo; and &rsaquo; are U+2039 and U+203A, and &apos; is an apostrophe. A numeric
+   reference to a C1 control names its Windows-1252 character; zero, a surrogate and a value past U+10FFFF are
+   U+FFFD. */
+static void scanner_named_and_numeric_references(dd_test* t)
+{
+	dd_arena a;
+	dd_arena_init_growable(&a, t->alloc, 0);
+
+	const char* dumped = dump_tokens(&a, (dd_string)DD_STR("&lsaquo; &rsaquo; &apos; &#150; &#0; &#xD800; &#x110000; "
+	                                                       "&#x80; &COPY; &Copy; &not; &raquo;"));
+	DD_EXPECT_STR(t,
+	              "w:\xE2\x80\xB9 _ w:\xE2\x80\xBA _ w:' _ w:\xE2\x80\x93 _ w:\xEF\xBF\xBD _ w:\xEF\xBF\xBD _ "
+	              "w:\xEF\xBF\xBD _ w:\xE2\x82\xAC _ w:\xC2\xA9 _ w:&Copy; _ w:\xC2\xAC _ w:\xC2\xBB",
+	              wv_s(dumped));
+
+	dd_arena_free(&a);
+}
+
 static void scanner_raw_text_elements(dd_test* t)
 {
 	dd_arena a;
@@ -195,6 +213,7 @@ static const dd_test_case scanner_cases[] = {
 	{"tags_and_attributes", scanner_tags_and_attributes},
 	{"unquoted_and_empty_attributes", scanner_unquoted_and_empty_attributes},
 	{"entity_decoding", scanner_entity_decoding},
+	{"named_and_numeric_references", scanner_named_and_numeric_references},
 	{"raw_text_elements", scanner_raw_text_elements},
 	{"comments_and_doctype", scanner_comments_and_doctype},
 	{"cjk_word_splitting", scanner_cjk_word_splitting},

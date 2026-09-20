@@ -1229,20 +1229,31 @@ static void handle_page_done_post(pt_app_state* a, dd_view_u8 payload)
 	const dd_string err = dd_block_string(blk, h->error);
 
 	const dd_arena_mark mark = dd_arena_save(&a->scratch);
-	const dd_string final_url = pt_redirected_url(asked, landed, &a->scratch);
+	dd_string final_url = pt_redirected_url(asked, landed, &a->scratch);
+	dd_string failure = err;
+	/* An address that does not fit cannot be kept, so the load fails with the address it asked for. */
+	if (final_url.len >= PT_URL_CAP)
+	{
+		final_url = asked;
+		if (failure.len == 0)
+		{
+			failure = (dd_string)DD_STR("The address the page redirects to is too long for Potato to keep.");
+		}
+	}
+	pt_page_landed(asked, final_url);
 
-	if (err.len != 0 || body.len == 0)
+	if (failure.len != 0 || body.len == 0)
 	{
 		if (a->eval.active)
 		{
 			char msg[1024];
 			(void)snprintf(msg, sizeof msg, "Navigation failed: %.*s: %.*s", (int)final_url.len,
-			               (const char*)final_url.p, (int)(err.len != 0 ? err.len : 16),
-			               err.len != 0 ? (const char*)err.p : "empty response");
+			               (const char*)final_url.p, (int)(failure.len != 0 ? failure.len : 16),
+			               failure.len != 0 ? (const char*)failure.p : "empty response");
 			pt_eval_log(dd_string_cstr(msg));
 		}
 		pt_page_load_html(&a->page, final_url,
-		                  pt_plain_text_page(err.len != 0 ? err : (dd_string)DD_STR("(empty response)"),
+		                  pt_plain_text_page(failure.len != 0 ? failure : (dd_string)DD_STR("(empty response)"),
 		                                     (dd_string)DD_STR("text/plain"), &a->scratch),
 		                  (dd_string)DD_STR("text/html; charset=utf-8"), dd_string_make(NULL, 0), -1);
 		a->eval.page_loaded = true;
@@ -1257,30 +1268,11 @@ static void handle_page_done_post(pt_app_state* a, dd_view_u8 payload)
 		               ctype.p != NULL ? (const char*)ctype.p : "");
 		pt_eval_log(dd_string_cstr(msg));
 	}
-
-	if (!dd_string_eq(final_url, asked))
+	if (!dd_string_eq(final_url, asked) && a->eval.active)
 	{
-		if (a->eval.active)
-		{
-			char msg[1024];
-			(void)snprintf(msg, sizeof msg, "Navigation redirected: %.*s", (int)final_url.len,
-			               (const char*)final_url.p);
-			pt_eval_log(dd_string_cstr(msg));
-		}
-		const size_t ulen = final_url.len < PT_URL_CAP - 1 ? final_url.len : PT_URL_CAP - 1;
-		memcpy(a->current_url, final_url.p, ulen);
-		a->current_url[ulen] = 0;
-		(void)ui_set_text(&a->title_view.view, PT_ID_ADDRESS, dd_string_make((const uint8_t*)a->current_url, ulen));
-		if (a->history_pos < a->history_count && dd_string_eq(dd_string_cstr(a->history[a->history_pos].url), asked))
-		{
-			memcpy(a->history[a->history_pos].url, a->current_url, ulen + 1);
-		}
-	}
-	else
-	{
-		const size_t ulen = final_url.len < PT_URL_CAP - 1 ? final_url.len : PT_URL_CAP - 1;
-		memcpy(a->current_url, final_url.p, ulen);
-		a->current_url[ulen] = 0;
+		char msg[1024];
+		(void)snprintf(msg, sizeof msg, "Navigation redirected: %.*s", (int)final_url.len, (const char*)final_url.p);
+		pt_eval_log(dd_string_cstr(msg));
 	}
 
 	dd_string doc_url;
@@ -1317,8 +1309,13 @@ static void handle_page_failed_post(pt_app_state* a, dd_view_u8 payload)
 	a->pending_http_id = 0;
 	a->page_loading = false;
 
-	const dd_string url = a->history_pos < a->history_count ? dd_string_cstr(a->history[a->history_pos].url)
-	                                                        : dd_string_cstr(a->current_url);
+	const dd_arena_mark mark = dd_arena_save(&a->scratch);
+	/* The page that could not be handed over is the one asked for: its address is the current one, as a failed load's
+	   is for Back and Forward. */
+	const dd_string url = dd_arena_string(&a->scratch, a->history_pos < a->history_count
+	                                                       ? dd_string_cstr(a->history[a->history_pos].url)
+	                                                       : dd_string_cstr(a->current_url));
+	pt_page_landed(url, url);
 	const dd_string err = (dd_string)DD_STR("The page could not be handed over: out of memory.");
 	if (a->eval.active)
 	{
@@ -1327,7 +1324,6 @@ static void handle_page_failed_post(pt_app_state* a, dd_view_u8 payload)
 		               (const char*)err.p);
 		pt_eval_log(dd_string_cstr(msg));
 	}
-	const dd_arena_mark mark = dd_arena_save(&a->scratch);
 	pt_page_load_html(&a->page, url, pt_plain_text_page(err, (dd_string)DD_STR("text/plain"), &a->scratch),
 	                  (dd_string)DD_STR("text/html; charset=utf-8"), dd_string_make(NULL, 0), -1);
 	a->eval.page_loaded = true;

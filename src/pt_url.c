@@ -2,6 +2,7 @@
 
 #include "pt.h"
 
+#include "libdesktop/sys/file.h"
 #include "libdesktop/sys/info.h"
 #include "libdesktop/sys/path.h"
 #include "libdesktop/text/case.h"
@@ -176,6 +177,11 @@ bool pt_same_document(dd_string a, dd_string b)
 	return true;
 }
 
+static bool http_space(uint8_t c)
+{
+	return c == ' ' || c == '\t' || c == '\r' || c == '\n';
+}
+
 bool pt_is_plain_text(dd_string content_type)
 {
 	size_t end = content_type.len;
@@ -187,12 +193,13 @@ bool pt_is_plain_text(dd_string content_type)
 			break;
 		}
 	}
+	/* HTTP whitespace (space, tab, CR, LF) may surround the media type. */
 	size_t start = 0;
-	while (start < end && content_type.p[start] == ' ')
+	while (start < end && http_space(content_type.p[start]))
 	{
 		start++;
 	}
-	while (end > start && content_type.p[end - 1] == ' ')
+	while (end > start && http_space(content_type.p[end - 1]))
 	{
 		end--;
 	}
@@ -410,13 +417,40 @@ static bool is_drive_path(dd_string p)
 	return p.len >= 2 && isalpha(p.p[0]) && p.p[1] == ':';
 }
 
+static bool is_file_url(dd_string url)
+{
+	return url.len >= 7 && ascii_ieq_n(url.p, (const uint8_t*)"file://", 7);
+}
+
+bool pt_is_file_url(dd_string url)
+{
+	return is_file_url(url);
+}
+
+/* The index of the query or fragment that begins value, or its length when it has neither. A '?' or '#' here is a
+   delimiter of the URL, which an encoded one (%3F, %23) never is. */
+static size_t tail_index(dd_string value)
+{
+	for (size_t i = 0; i < value.len; ++i)
+	{
+		if (value.p[i] == '?' || value.p[i] == '#')
+		{
+			return i;
+		}
+	}
+	return value.len;
+}
+
+/* The path of a file URL. The query and fragment are cut off before the path is decoded, and the path is decoded once:
+   a %23 names a '#' in the file's name. */
 static dd_string file_url_to_path(dd_string url, dd_arena* out)
 {
-	if (url.len < 7 || !ascii_ieq_n(url.p, (const uint8_t*)"file://", 7))
+	if (!is_file_url(url))
 	{
 		return dd_string_make(NULL, 0);
 	}
 	dd_string rest = dd_string_make(url.p + 7, url.len - 7);
+	rest = dd_string_make(rest.p, tail_index(rest));
 	if (rest.len >= 10 && ascii_ieq_n(rest.p, (const uint8_t*)"localhost", 9) && rest.p[9] == '/')
 	{
 		rest = dd_string_make(rest.p + 9, rest.len - 9);
@@ -448,6 +482,11 @@ static dd_string file_url_to_path(dd_string url, dd_arena* out)
 		return dd_string_make(buf, decoded.len);
 	}
 	return decoded;
+}
+
+dd_string pt_file_url_path(dd_string url, dd_arena* out)
+{
+	return file_url_to_path(url, out);
 }
 
 static dd_string normalize_local_join(dd_string base_dir, dd_string rel, dd_arena* out)
@@ -498,15 +537,64 @@ static dd_string normalize_local_join(dd_string base_dir, dd_string rel, dd_aren
 	return full;
 }
 
+/* A local address: its path, then the query and fragment it had. A path with a '#' or '?', or a query, is written as a
+   file URL with those escaped, so that its delimiters are never taken for the address's own. */
+static dd_string local_target(dd_string path, dd_string tail, dd_arena* out)
+{
+	const bool query = tail.len != 0 && tail.p[0] == '?';
+	if (path.len == 0 || (tail_index(path) == path.len && !query))
+	{
+		return arena_concat2(out, path, tail);
+	}
+	const bool unc = path.len >= 2 && is_sep(path.p[0]) && is_sep(path.p[1]);
+	const dd_string prefix = unc                 ? dd_string_cstr("file:")
+	                         : is_sep(path.p[0]) ? dd_string_cstr("file://")
+	                                             : dd_string_cstr("file:///");
+	uint8_t* buf = (uint8_t*)dd_arena_alloc_uninit(out, prefix.len + 3 * path.len + tail.len + 1, 1);
+	if (buf == NULL)
+	{
+		return dd_string_make(NULL, 0);
+	}
+	size_t n = 0;
+	memcpy(buf, prefix.p, prefix.len);
+	n = prefix.len;
+	for (size_t i = 0; i < path.len; ++i)
+	{
+		const uint8_t c = path.p[i];
+		if (c == '\\')
+		{
+			buf[n++] = '/';
+		}
+		else if (c == '%' || c == '#' || c == '?')
+		{
+			const char* code = c == '%' ? "%25" : (c == '#' ? "%23" : "%3F");
+			memcpy(buf + n, code, 3);
+			n += 3;
+		}
+		else
+		{
+			buf[n++] = c;
+		}
+	}
+	if (tail.len != 0)
+	{
+		memcpy(buf + n, tail.p, tail.len);
+		n += tail.len;
+	}
+	buf[n] = 0;
+	return dd_string_make(buf, n);
+}
+
 dd_string pt_resolve_url(dd_string base, dd_string rel, dd_arena* out)
 {
 	if (rel.len == 0)
 	{
 		return dd_arena_string(out, base);
 	}
-	if (rel.len >= 7 && ascii_ieq_n(rel.p, (const uint8_t*)"file://", 7))
+	if (is_file_url(rel))
 	{
-		return file_url_to_path(rel, out);
+		const size_t cut = tail_index(rel);
+		return local_target(file_url_to_path(rel, out), dd_string_make(rel.p + cut, rel.len - cut), out);
 	}
 	if (pt_has_scheme(rel))
 	{
@@ -598,32 +686,105 @@ dd_string pt_resolve_url(dd_string base, dd_string rel, dd_arena* out)
 		return arena_concat2(out, origin, arena_concat2(out, norm, rel_tail));
 	}
 
-	/* Local file base path. */
+	/* A local base: the reference's path decodes once, as a URL's does; its query and fragment are kept as written. */
 	if (base.len > 0)
 	{
 		dd_string base_doc;
 		dd_string unused;
 		pt_split_fragment(base, &base_doc, &unused);
-		if (is_sep(rel.p[0]))
+		const dd_string base_path = is_file_url(base_doc) ? file_url_to_path(base_doc, out) : base_doc;
+		const size_t cut = tail_index(rel);
+		const dd_string rel_path = dd_string_make(rel.p, cut);
+		const dd_string rel_tail = dd_string_make(rel.p + cut, rel.len - cut);
+		if (rel_path.len == 0)
 		{
-			if (pt_windows_path_semantics() && is_drive_path(base_doc))
-			{
-				return normalize_local_join(dd_string_make(base_doc.p, 2), rel, out);
-			}
-			return dd_arena_string(out, rel);
+			return local_target(base_path, rel_tail, out);
 		}
-		size_t dir_end = base_doc.len;
-		while (dir_end > 0 && !is_sep(base_doc.p[dir_end - 1]))
+		const dd_string decoded = pt_percent_decode(rel_path, out);
+		if (decoded.len == 0)
+		{
+			return dd_string_make(NULL, 0);
+		}
+		if (is_sep(decoded.p[0]))
+		{
+			if (pt_windows_path_semantics() && is_drive_path(base_path))
+			{
+				return local_target(normalize_local_join(dd_string_make(base_path.p, 2), decoded, out), rel_tail, out);
+			}
+			return local_target(decoded, rel_tail, out);
+		}
+		size_t dir_end = base_path.len;
+		while (dir_end > 0 && !is_sep(base_path.p[dir_end - 1]))
 		{
 			dir_end--;
 		}
 		if (dir_end > 0)
 		{
-			return normalize_local_join(dd_string_make(base_doc.p, dir_end), rel, out);
+			return local_target(normalize_local_join(dd_string_make(base_path.p, dir_end), decoded, out), rel_tail,
+			                    out);
 		}
+		return local_target(decoded, rel_tail, out);
 	}
 
 	return dd_arena_string(out, rel);
+}
+
+bool pt_is_text_file_path(dd_string path)
+{
+	const dd_string ext = sys_path_extension(path);
+	return ext.len == 4 && pt_find_ignoring_case(ext, (dd_string)DD_STR(".txt")) == 0;
+}
+
+/* Windows opens a path that names another machine through the file-sharing client, so such a path is network
+   access: \\host\share and //host/share, \\?\UNC\..., \??\UNC\..., and any other device-namespace path that is
+   not a drive's (\\?\C:\ and \\.\C:\ stay local). */
+static bool windows_remote_path(dd_string p)
+{
+	if (p.len < 2 || !is_sep(p.p[0]))
+	{
+		return false;
+	}
+	const bool nt_prefix = p.len >= 4 && p.p[1] == '?' && p.p[2] == '?' && is_sep(p.p[3]);
+	if (!is_sep(p.p[1]) && !nt_prefix)
+	{
+		return false;
+	}
+	/* \\?\X:, \\.\X: and \??\X: are a drive's own paths. */
+	const bool device = nt_prefix || (p.len >= 4 && (p.p[2] == '?' || p.p[2] == '.') && is_sep(p.p[3]));
+	if (device && p.len >= 6 && isalpha(p.p[4]) && p.p[5] == ':')
+	{
+		return false;
+	}
+	return true;
+}
+
+bool pt_is_remote_file_path(dd_string value)
+{
+	if (value.len >= 7 && ascii_ieq_n(value.p, (const uint8_t*)"file://", 7))
+	{
+		size_t host_end = 7;
+		while (host_end < value.len && value.p[host_end] != '/' && value.p[host_end] != '\\')
+		{
+			host_end++;
+		}
+		const size_t host_len = host_end - 7;
+		const bool local_host = host_len == 0 ||
+		                        (host_len == 9 && ascii_ieq_n(value.p + 7, (const uint8_t*)"localhost", 9));
+		if (!local_host)
+		{
+			return true;
+		}
+	}
+	if (!pt_windows_path_semantics())
+	{
+		return false;
+	}
+	/* Room for a path and the current folder before it; one that does not fit is refused. */
+	uint8_t storage[4 * PT_URL_CAP];
+	dd_arena scratch;
+	dd_arena_init(&scratch, dd_slice_u8_make(storage, sizeof storage));
+	const dd_string path = pt_absolute_file_path(value, &scratch);
+	return scratch.failed || windows_remote_path(path);
 }
 
 dd_string pt_absolute_file_path(dd_string value, dd_arena* out)
@@ -663,6 +824,53 @@ dd_string pt_absolute_file_path(dd_string value, dd_arena* out)
 	len += path.len;
 	buf[len] = 0;
 	return dd_string_make(buf, len);
+}
+
+bool pt_url_copy(char dst[PT_URL_CAP], dd_string url)
+{
+	if (url.len >= PT_URL_CAP)
+	{
+		return false;
+	}
+	if (url.len != 0)
+	{
+		memcpy(dst, url.p, url.len);
+	}
+	dst[url.len] = 0;
+	return true;
+}
+
+dd_status pt_read_local_file(dd_string path, size_t max_bytes, dd_arena* out, dd_string* bytes)
+{
+	*bytes = dd_string_make(NULL, 0);
+	size_t size = 0;
+	const dd_status probe = sys_file_read_all(path, dd_slice_u8_make(NULL, 0), &size, NULL);
+	if (probe == DD_OK)
+	{
+		return size == 0 ? DD_OK : DD_CHANGED;
+	}
+	if (probe != DD_TOO_SMALL)
+	{
+		return probe;
+	}
+	if (size > max_bytes)
+	{
+		return DD_TOO_LARGE;
+	}
+	uint8_t* buf = (uint8_t*)dd_arena_alloc_uninit(out, size + 1, 1);
+	if (buf == NULL)
+	{
+		return DD_NO_MEMORY;
+	}
+	size_t got = 0;
+	const dd_status st = sys_file_read_all(path, dd_slice_u8_make(buf, size), &got, NULL);
+	if (st != DD_OK)
+	{
+		return st;
+	}
+	buf[got] = 0;
+	*bytes = dd_string_make(buf, got);
+	return DD_OK;
 }
 
 dd_string pt_typed_url(dd_string text, dd_arena* out)
