@@ -88,6 +88,17 @@ static inline int wv_add_sat(int a, int b)
 	const int64_t s = (int64_t)a + (int64_t)b;
 	return s > INT32_MAX ? INT32_MAX : s < INT32_MIN ? INT32_MIN : (int)s;
 }
+/* a + b in pixels, clamped to WV_MAX_PX either way: a running sum of many lengths that is itself a length. */
+static inline int wv_px_add(int a, int b)
+{
+	const int64_t s = (int64_t)a + (int64_t)b;
+	return s > WV_MAX_PX ? WV_MAX_PX : s < -WV_MAX_PX ? -WV_MAX_PX : (int)s;
+}
+/* The length of n gaps. */
+static inline int wv_px_gaps(int gap, int n)
+{
+	return wv_px_d((double)gap * (double)n);
+}
 
 /* ---- Vectors and maps -------------------------------------------------------------------------------------- */
 
@@ -340,7 +351,9 @@ typedef enum wv_flex_wrap
 	WV_FLEX_WRAP_WRAP_REVERSE,
 } wv_flex_wrap;
 
-#define WV_FLEX_JUSTIFY_CONTENT_STRINGS "flex-start;flex-end;center;space-between;space-around;space-evenly"
+/* align-content's keywords too. stretch, what both start as, lengthens lines and auto tracks, and is flex-start where
+   there are none to lengthen. */
+#define WV_FLEX_JUSTIFY_CONTENT_STRINGS "flex-start;flex-end;center;space-between;space-around;space-evenly;stretch"
 typedef enum wv_flex_justify_content
 {
 	WV_FLEX_JUSTIFY_CONTENT_FLEX_START,
@@ -349,9 +362,11 @@ typedef enum wv_flex_justify_content
 	WV_FLEX_JUSTIFY_CONTENT_SPACE_BETWEEN,
 	WV_FLEX_JUSTIFY_CONTENT_SPACE_AROUND,
 	WV_FLEX_JUSTIFY_CONTENT_SPACE_EVENLY,
+	WV_FLEX_JUSTIFY_CONTENT_STRETCH,
 } wv_flex_justify_content;
 
-#define WV_FLEX_ALIGN_ITEMS_STRINGS "stretch;flex-start;flex-end;center;baseline"
+/* auto, of align-self and justify-self only, is the container's alignment. */
+#define WV_FLEX_ALIGN_ITEMS_STRINGS "stretch;flex-start;flex-end;center;baseline;auto"
 typedef enum wv_flex_align_items
 {
 	WV_FLEX_ALIGN_ITEMS_STRETCH,
@@ -359,7 +374,18 @@ typedef enum wv_flex_align_items
 	WV_FLEX_ALIGN_ITEMS_FLEX_END,
 	WV_FLEX_ALIGN_ITEMS_CENTER,
 	WV_FLEX_ALIGN_ITEMS_BASELINE,
+	WV_FLEX_ALIGN_ITEMS_AUTO,
 } wv_flex_align_items;
+
+#define WV_OBJECT_FIT_STRINGS "fill;contain;cover;none;scale-down"
+typedef enum wv_object_fit
+{
+	WV_OBJECT_FIT_FILL,
+	WV_OBJECT_FIT_CONTAIN,
+	WV_OBJECT_FIT_COVER,
+	WV_OBJECT_FIT_NONE,
+	WV_OBJECT_FIT_SCALE_DOWN,
+} wv_object_fit;
 
 #define WV_FONT_SIZE_STRINGS "xx-small;x-small;small;medium;large;x-large;xx-large;smaller;larger"
 typedef enum wv_font_size
@@ -406,7 +432,7 @@ typedef enum wv_font_weight
 } wv_font_weight;
 
 #define WV_LIST_STYLE_TYPE_STRINGS                                                                                     \
-	"none;circle;disc;square;armenian;cjk-ideographic;decimal;decimal-leading-zero;georgian;hebrew;hiragana;hiragana-iroha;katakana;katakana-iroha;lower-alpha;lower-greek;lower-latin;lower-roman;upper-alpha;upper-latin;upper-roman"
+	"none;circle;disc;square;armenian;cjk-ideographic;decimal;decimal-leading-zero;georgian;hebrew;hiragana;hiragana-iroha;katakana;katakana-iroha;lower-alpha;lower-greek;lower-latin;lower-roman;upper-alpha;upper-latin;upper-roman;disclosure-closed;disclosure-open"
 typedef enum wv_list_style_type
 {
 	WV_LIST_STYLE_TYPE_NONE,
@@ -430,6 +456,8 @@ typedef enum wv_list_style_type
 	WV_LIST_STYLE_TYPE_UPPER_ALPHA,
 	WV_LIST_STYLE_TYPE_UPPER_LATIN,
 	WV_LIST_STYLE_TYPE_UPPER_ROMAN,
+	WV_LIST_STYLE_TYPE_DISCLOSURE_CLOSED,
+	WV_LIST_STYLE_TYPE_DISCLOSURE_OPEN,
 } wv_list_style_type;
 
 #define WV_LIST_STYLE_POSITION_STRINGS "inside;outside"
@@ -538,21 +566,25 @@ typedef enum wv_background_repeat
 	WV_BACKGROUND_REPEAT_NO_REPEAT,
 } wv_background_repeat;
 
-#define WV_BACKGROUND_BOX_STRINGS "border-box;padding-box;content-box"
+#define WV_BACKGROUND_BOX_STRINGS "border-box;padding-box;content-box;text"
 typedef enum wv_background_box
 {
 	WV_BACKGROUND_BOX_BORDER,
 	WV_BACKGROUND_BOX_PADDING,
 	WV_BACKGROUND_BOX_CONTENT,
+	/* Only the text shows the background, which is not painted. */
+	WV_BACKGROUND_BOX_TEXT,
 } wv_background_box;
 
-#define WV_ELEMENT_POSITION_STRINGS "static;relative;absolute;fixed"
+#define WV_ELEMENT_POSITION_STRINGS "static;relative;absolute;fixed;sticky"
 typedef enum wv_element_position
 {
 	WV_ELEMENT_POSITION_STATIC,
 	WV_ELEMENT_POSITION_RELATIVE,
 	WV_ELEMENT_POSITION_ABSOLUTE,
 	WV_ELEMENT_POSITION_FIXED,
+	/* Only while a style is computed: such a box is then a relative one with no offsets, as nothing sticks. */
+	WV_ELEMENT_POSITION_STICKY,
 } wv_element_position;
 
 #define WV_TEXT_ALIGN_STRINGS "left;right;center;justify"
@@ -746,6 +778,17 @@ void wv_transform_text(char* text, wv_text_transform tt);
 
 /* ---- CSS values -------------------------------------------------------------------------------------------- */
 
+/* A sum of lengths: calc_percent to calc_vh of a wv_length, for one of its bounds. */
+typedef struct wv_calc_bound
+{
+	float percent;
+	float fixed;
+	float em;
+	float rem;
+	float vw;
+	float vh;
+} wv_calc_bound;
+
 /* A CSS length: a number in units, a keyword's index among a property's predefined words, or a calc(). */
 typedef struct wv_length
 {
@@ -762,6 +805,11 @@ typedef struct wv_length
 	float calc_rem;
 	float calc_vw;
 	float calc_vh;
+	/* What min(), max() and clamp() hold the sum between; the lower bound wins. */
+	bool calc_has_lo;
+	bool calc_has_hi;
+	wv_calc_bound calc_lo;
+	wv_calc_bound calc_hi;
 } wv_length;
 
 static inline bool wv_length_is_predefined(const wv_length* l)
@@ -798,7 +846,9 @@ static inline float wv_length_val(const wv_length* l)
 }
 static inline bool wv_length_has_percent(const wv_length* l)
 {
-	return l->calc ? l->calc_percent != 0 : !l->predefined && l->units == WV_CSS_UNITS_PERCENTAGE;
+	return l->calc ? l->calc_percent != 0 || (l->calc_has_lo && l->calc_lo.percent != 0) ||
+	                     (l->calc_has_hi && l->calc_hi.percent != 0)
+	               : !l->predefined && l->units == WV_CSS_UNITS_PERCENTAGE;
 }
 int wv_length_calc_percent(const wv_length* l, int width);
 /* A width, height or one of their limits: never negative, as a calc() that goes below zero is clamped to it. */
@@ -807,13 +857,20 @@ static inline int wv_length_size(const wv_length* l, int width)
 	const int v = wv_length_calc_percent(l, width);
 	return v > 0 ? v : 0;
 }
+/* A row-gap or column-gap in pixels, a percentage being of base. */
+static inline int wv_gap_of(const wv_length* gap, int base)
+{
+	return wv_length_is_predefined(gap) ? 0 : wv_length_size(gap, base);
+}
 bool wv_length_eq(const wv_length* a, const wv_length* b);
 void wv_length_resolve_calc(wv_length* l, float font_size, float root_font_size, float vw, float vh);
 float wv_resolve_term_to_px(float value, wv_css_units units);
 /* text read as a length: a calc(), one of predefs (a ;-list) as its index, or a number and its unit; def when
    none of them. */
 void wv_length_from_string(wv_length* l, const char* text, const char* predefs, int def);
-/* A calc() into l, which holds zero when the expression does not read whole; false then. */
+/* Whether text is a calc(), min(), max() or clamp(). */
+bool wv_is_calc(const char* text);
+/* A calc(), min(), max() or clamp() into l, which holds zero when the expression does not read whole; false then. */
 bool wv_length_parse_calc(wv_length* l, const char* text);
 
 typedef struct wv_css_margins
@@ -915,9 +972,39 @@ typedef struct wv_borders
 	wv_border_radius radius;
 } wv_borders;
 
+enum
+{
+	WV_GRADIENT_STOPS = 12
+};
+
+typedef struct wv_gradient_stop
+{
+	/* A share of the gradient line, or pixels along it; neither where the page left it to be spaced. */
+	double at;
+	bool in_px;
+	bool placed;
+	wv_color color;
+} wv_gradient_stop;
+
+/* A linear-gradient(). */
+typedef struct wv_gradient
+{
+	/* The way it runs, y downwards. */
+	double dx;
+	double dy;
+	bool to_corner;
+	bool repeating;
+	/* A url() is a layer above it. */
+	bool below_picture;
+	int count;
+	wv_gradient_stop stops[WV_GRADIENT_STOPS];
+} wv_gradient;
+
 typedef struct wv_background
 {
 	const char* image;
+	/* The first linear gradient among the layers, or null. */
+	const wv_gradient* gradient;
 	const char* baseurl;
 	wv_color color;
 	wv_background_attachment attachment;
@@ -931,6 +1018,9 @@ typedef struct wv_background
 typedef struct wv_background_paint
 {
 	const wv_image* image;
+	const wv_gradient* gradient;
+	/* The gradient's first tile. */
+	wv_pos gradient_box;
 	wv_background_attachment attachment;
 	wv_background_repeat repeat;
 	wv_color color;
@@ -941,6 +1031,8 @@ typedef struct wv_background_paint
 	wv_size image_size;
 	int position_x;
 	int position_y;
+	/* The image is a mask: it is drawn in the colour, which fills nothing. */
+	bool masked;
 	bool is_root;
 } wv_background_paint;
 
@@ -962,8 +1054,12 @@ typedef enum wv_prop
 {
 	WV_PROP_POTATO_BORDER_SPACING_X,
 	WV_PROP_POTATO_BORDER_SPACING_Y,
-	/* Set where mask-image names a mask, which is not drawn. */
-	WV_PROP_POTATO_MASK,
+	WV_PROP_POTATO_MASK_BASEURL,
+	WV_PROP_POTATO_MASK_IMAGE,
+	WV_PROP_POTATO_MASK_POSITION,
+	WV_PROP_POTATO_MASK_REPEAT,
+	WV_PROP_POTATO_MASK_SIZE,
+	WV_PROP_ALIGN_CONTENT,
 	WV_PROP_ALIGN_ITEMS,
 	WV_PROP_ALIGN_SELF,
 	WV_PROP_BACKGROUND_ATTACHMENT,
@@ -1009,6 +1105,7 @@ typedef enum wv_prop
 	WV_PROP_CONTENT,
 	WV_PROP_CURSOR,
 	WV_PROP_DISPLAY,
+	WV_PROP_FILL,
 	WV_PROP_FLEX_BASIS,
 	WV_PROP_FLEX_DIRECTION,
 	WV_PROP_FLEX_GROW,
@@ -1020,7 +1117,6 @@ typedef enum wv_prop
 	WV_PROP_FONT_STYLE,
 	WV_PROP_FONT_VARIANT,
 	WV_PROP_FONT_WEIGHT,
-	WV_PROP_GAP,
 	WV_PROP_GRID_AUTO_COLUMNS,
 	WV_PROP_GRID_AUTO_FLOW,
 	WV_PROP_GRID_AUTO_ROWS,
@@ -1033,6 +1129,7 @@ typedef enum wv_prop
 	WV_PROP_GRID_TEMPLATE_ROWS,
 	WV_PROP_HEIGHT,
 	WV_PROP_JUSTIFY_CONTENT,
+	WV_PROP_JUSTIFY_ITEMS,
 	WV_PROP_JUSTIFY_SELF,
 	WV_PROP_LEFT,
 	WV_PROP_LINE_HEIGHT,
@@ -1048,6 +1145,9 @@ typedef enum wv_prop
 	WV_PROP_MAX_WIDTH,
 	WV_PROP_MIN_HEIGHT,
 	WV_PROP_MIN_WIDTH,
+	WV_PROP_OBJECT_FIT,
+	WV_PROP_OPACITY,
+	WV_PROP_ORDER,
 	WV_PROP_OVERFLOW,
 	WV_PROP_PADDING_BOTTOM,
 	WV_PROP_PADDING_LEFT,
@@ -1117,6 +1217,10 @@ typedef struct wv_decl
 	bool important;
 	const char* value;
 	wv_value parsed;
+	/* Set for a longhand whose shorthand holds a var(): value is then the shorthand's whole text, and which part of it
+	   is this property's is known only once the variable is. */
+	const char* shorthand;
+	const char* baseurl;
 } wv_decl;
 
 /* A rule's declarations, sorted by property; and its --custom properties, by name. */
@@ -1125,6 +1229,15 @@ typedef struct wv_style
 	WV_VEC(wv_decl) props;
 	wv_map custom;
 } wv_style;
+
+/* The last shorthand expanded for its var(): its properties are read one after another. */
+typedef struct wv_expansion
+{
+	const char* value;
+	const char* shorthand;
+	const wv_map* custom;
+	wv_style style;
+} wv_expansion;
 
 typedef struct wv_document wv_document;
 
@@ -1376,6 +1489,8 @@ typedef struct wv_css
 	/* The sheet being parsed has had a rule other than @charset, @import or an @layer statement: CSS ignores an
 	   @import after one. */
 	bool parsing_past_imports;
+	/* The at-rules around the rules being parsed. */
+	int parsing_depth;
 } wv_css;
 
 /* The document's side of a stylesheet: the media lists its rules use, and the sheets it imports. An imported sheet
@@ -1426,6 +1541,8 @@ typedef struct wv_inherited
 	const char* list_style_image;
 	const char* list_style_image_baseurl;
 	const char* cursor;
+	/* The fill of an SVG's shapes; empty for none declared. */
+	const char* fill;
 	wv_length text_indent;
 	wv_border_collapse border_collapse;
 	wv_caption_side caption_side;
@@ -1471,16 +1588,24 @@ typedef struct wv_computed
 	/* A border styled none or hidden has no width. */
 	wv_borders borders;
 	wv_background bg;
+	/* The image that cuts the background to its shape, or null. */
+	const wv_background* mask;
+	wv_object_fit object_fit;
+	/* An opacity of 0, the only one that changes anything here: a form control with it is not drawn. */
+	bool see_through;
 
 	wv_flex_direction flex_direction;
 	wv_flex_wrap flex_wrap;
 	wv_flex_justify_content justify_content;
+	wv_flex_justify_content align_content;
 	wv_flex_align_items align_items;
 	wv_flex_align_items align_self;
+	wv_flex_align_items justify_items;
+	wv_flex_align_items justify_self;
 	float flex_grow;
 	float flex_shrink;
 	wv_length flex_basis;
-	int flex_gap;
+	int order;
 
 	wv_length row_gap;
 	wv_length column_gap;
@@ -1544,6 +1669,8 @@ typedef enum wv_element_type
 	WV_EL_CDATA,
 	WV_EL_COMMENT,
 	WV_EL_DIV,
+	/* A form control: replaced content, drawn by wv_field.c. */
+	WV_EL_FIELD,
 	WV_EL_FONT,
 	WV_EL_IMAGE,
 	WV_EL_LINK,
@@ -1569,6 +1696,14 @@ typedef struct wv_attr
 	const char* value;
 } wv_attr;
 
+/* An SVG's markup as a data: URL, with the CSS colour and fill it is drawn with. */
+typedef struct wv_svg_url
+{
+	const char* url; /* Null for none. */
+	const char* fill;
+	wv_color color;
+} wv_svg_url;
+
 struct wv_element
 {
 	wv_element_type type;
@@ -1592,6 +1727,8 @@ struct wv_element
 	WV_VEC(wv_attr) attrs;
 	wv_strs pseudo_classes;
 	WV_VEC(wv_used_selector) used_styles;
+	/* An inline SVG as image URLs, in the colours it was last drawn in. */
+	wv_svg_url svg_urls[2];
 	wv_box* layout;
 };
 
@@ -1613,8 +1750,12 @@ static inline wv_style_display wv_el_display(const wv_element* el)
 	return wv_el_is_text(el) ? WV_DISPLAY_INLINE_TEXT : el->css->display;
 }
 wv_white_space wv_el_white_space(const wv_element* el);
+/* The image URL of an inline SVG in its present colours, whose image it asks for when they are new. */
+const char* wv_el_svg_url(wv_element* el);
 /* False when the child was refused; it stays the caller's. */
 bool wv_el_append_child(wv_element* el, wv_element* child);
+/* A word or space of n bytes, to be a child of parent or one near it; NULL when the arena refuses. */
+wv_element* wv_el_make_text(wv_element* parent, wv_element_type type, const char* p, size_t n);
 bool wv_el_append_space(wv_element* el, const char* p, size_t n);
 bool wv_el_append_text(wv_element* el, const char* p, size_t n);
 bool wv_el_find_styles_changes(wv_element* el, wv_boxes* redraw);
@@ -1740,6 +1881,8 @@ typedef struct wv_table_grid
 	WV_VEC(wv_table_cell_row) cells;
 	WV_VEC(wv_table_column) columns;
 	WV_VEC(wv_table_row) rows;
+	/* The row below the last each column is taken to by a cell spanning rows. */
+	wv_int_vec row_span_ends;
 } wv_table_grid;
 
 typedef struct wv_layout_memo
@@ -1749,6 +1892,8 @@ typedef struct wv_layout_memo
 	int y;
 	int max_width;
 	bool second_pass;
+	int given_width;
+	int definite_height;
 	int width;
 	wv_pos pos;
 	wv_margins margin;
@@ -1763,10 +1908,25 @@ typedef struct wv_measured_width
 	int width;
 } wv_measured_width;
 
+/* What a flex row measured this box at as its item: its intrinsic width, and its min-content width. */
+typedef struct wv_measured_item
+{
+	int epoch;
+	int base_size;
+	int min_content;
+} wv_measured_item;
+
+/* As many as a table asks of a nested one: a pixel, all the room there is, and its least and greatest widths. */
+enum
+{
+	WV_MEASURED_WIDTHS = 4,
+};
+
 typedef struct wv_layout_cache
 {
 	wv_layout_memo memo;
-	wv_measured_width measured[2];
+	wv_measured_width measured[WV_MEASURED_WIDTHS];
+	wv_measured_item row_item;
 } wv_layout_cache;
 
 /* A box of the box tree: an element's, a run of text's, or an anonymous one (element null). Layout sets its
@@ -1812,6 +1972,13 @@ struct wv_box
 	wv_length column_width;
 
 	wv_layout_cache* cache;
+	/* The content width a flex or grid container gave this item, in place of its CSS width; -1 for none. */
+	int given_width;
+	/* A height the box's place gives it, over its CSS one. */
+	int given_height;
+	bool has_given_height;
+	/* How many lines a flex container's items took. */
+	int flex_lines;
 	int valign_shift;
 	/* The line boxes boxes.p holds that a layout made: those past boxes.len are reused by the next. */
 	uint32_t lines_made;
@@ -1928,7 +2095,7 @@ static inline bool wv_box_is_break(const wv_box* b)
 }
 static inline bool wv_box_is_replaced(const wv_box* b)
 {
-	return b->type == WV_EL_IMAGE || b->type == WV_EL_SVG;
+	return b->type == WV_EL_IMAGE || b->type == WV_EL_SVG || b->type == WV_EL_FIELD;
 }
 static inline bool wv_box_is_inline_box(const wv_box* b)
 {
@@ -2033,6 +2200,10 @@ bool wv_box_is_ancestor(const wv_box* b, const wv_box* of);
 /* The box's content box in document space. */
 wv_pos wv_box_get_placement(const wv_box* b);
 void wv_box_get_content_size(const wv_box* b, wv_size* sz, int max_width);
+/* wv_field.c: a form control's size without CSS, and the space below its text's baseline. */
+wv_size wv_field_natural_size(const wv_box* b);
+int wv_field_base_line(const wv_box* b);
+
 wv_font wv_box_get_font(const wv_box* b, wv_font_metrics* fm);
 void wv_box_calc_document_size(wv_box* b, wv_size* sz, int x, int y);
 
@@ -2064,10 +2235,20 @@ wv_table_grid* wv_box_grid(wv_box* b);
 void wv_box_init_table(wv_box* b);
 int wv_box_layout_table(wv_box* b, int x, int y, int max_width);
 int wv_box_layout_flex(wv_box* b, int x, int y, int max_width);
-int wv_box_layout_grid(wv_box* b, int content_width);
+/* Makes a laid out flex or grid item `height` pixels high, moving a flex container's own items to suit. */
+void wv_box_stretch(wv_box* b, int height);
+/* How wide a flex or grid item is with all the room it could want, margins and all. Lays it out. */
+int wv_box_max_content_width(wv_box* b);
+/* `fits` for a grid only as wide as its content, up to content_width. */
+int wv_box_layout_grid(wv_box* b, int content_width, bool fits);
+/* Shares `remaining` pixels among item_count items: what comes before the first, and what is added to each gap. */
+void wv_justify(wv_flex_justify_content jc, int remaining, int item_count, int* main_offset, int* gap_extra);
 
 /* wv_block.c: block layout, floats and positioned boxes. */
 int wv_box_render(wv_box* b, int x, int y, int max_width, bool second_pass);
+/* wv_box_render for a flex or grid item whose container has settled its content width: given, or -1 for none.
+   max_width is still what its percentages are of. */
+int wv_box_render_given(wv_box* b, int x, int y, int max_width, int given);
 /* The width a box takes given available, from what an earlier layout this epoch found when it can. */
 int wv_box_measure(wv_box* b, int available);
 bool wv_box_collapse_top_margin(const wv_box* b);
@@ -2079,6 +2260,8 @@ bool wv_box_get_predefined_height(const wv_box* b, int* p_height);
    percentage of a containing height that is not definite). */
 bool wv_box_height_limit(const wv_box* b, const wv_length* l, int* limit);
 int wv_box_calc_width(const wv_box* b, int def_val);
+/* An inline drawing's size when nothing gives it one: 24 pixels wide, in its viewBox's shape. */
+wv_size wv_svg_natural_size(const char* viewbox);
 int wv_box_get_floats_height(const wv_box* b, wv_element_float el_float);
 int wv_box_get_left_floats_height(const wv_box* b);
 int wv_box_get_right_floats_height(const wv_box* b);
@@ -2157,6 +2340,8 @@ typedef enum wv_item_kind
 	WV_ITEM_BORDERS,
 	WV_ITEM_MARKER,
 	WV_ITEM_CLIP,
+	/* The clip set by the first `index` clips in force, or none, until the next WV_ITEM_UNCLIP. */
+	WV_ITEM_CLIP_BASE,
 	WV_ITEM_UNCLIP,
 } wv_item_kind;
 
@@ -2193,9 +2378,12 @@ typedef struct wv_display_list
 	WV_VEC(wv_borders_item) borders;
 	WV_VEC(wv_list_marker) markers;
 	int fixed;
+	int clip_depth;
+	/* The clips that apply to the absolutely positioned boxes of the positioned pass being recorded. */
+	int absolute_clips;
 } wv_display_list;
 
-/* What draws: the clip stack over a device. */
+/* What draws: the clip stack over a device. Each clip lies within the one below it; one of a negative width is none. */
 typedef struct wv_renderer
 {
 	const wv_device* dc;
@@ -2212,16 +2400,25 @@ void wv_list_draw_background(wv_display_list* l, const wv_background_paint* bg);
 void wv_list_draw_borders(wv_display_list* l, const wv_borders* borders, wv_pos pos, bool root);
 void wv_list_draw_marker(wv_display_list* l, const wv_list_marker* marker);
 void wv_list_set_clip(wv_display_list* l, wv_pos pos, bool valid_x, bool valid_y);
+void wv_list_set_clip_base(wv_display_list* l, int depth);
 void wv_list_del_clip(wv_display_list* l);
+
+/* What is drawn inside a form control, whose content box is `pos`. */
+void wv_field_draw(const wv_box* b, wv_display_list* list, wv_pos pos);
 void wv_list_clear(wv_display_list* l);
 void wv_list_replay(const wv_display_list* l, wv_renderer* r, int x, int y, const wv_pos* clip);
 const wv_pos* wv_list_everything(void);
+
+/* wv_draw.c: draws what the display list records. */
+/* The first linear gradient among the layers of a background-image, made in `styles`; null for none. */
+const wv_gradient* wv_gradient_parse(wv_document* doc, const char* text, wv_color current, int font_size);
 
 void wv_renderer_draw_text(wv_renderer* r, const char* text, size_t len, wv_font font, wv_color color, wv_pos pos);
 void wv_renderer_draw_background(wv_renderer* r, const wv_background_paint* bg);
 void wv_renderer_draw_borders(wv_renderer* r, const wv_borders* borders, wv_pos pos, bool root);
 void wv_renderer_draw_marker(wv_renderer* r, const wv_list_marker* marker);
 void wv_renderer_set_clip(wv_renderer* r, wv_pos pos, bool valid_x, bool valid_y);
+void wv_renderer_set_clip_base(wv_renderer* r, uint32_t depth);
 void wv_renderer_del_clip(wv_renderer* r);
 void wv_renderer_fill_rect(wv_renderer* r, wv_pos pos, wv_color color);
 void wv_renderer_draw_image(wv_renderer* r, const wv_image* img, wv_pos pos);
@@ -2274,6 +2471,8 @@ struct wv_document
 	wv_media_features media;
 	WV_VEC(wv_media_list*) media_lists;
 	wv_pos_vec fixed_boxes;
+	/* The places in the box tree's table grids that no cell begins in. */
+	int empty_cells;
 
 	/* Fonts by their description; images by URL, null while loading; text widths by font and text. */
 	wv_map fonts;
@@ -2281,6 +2480,7 @@ struct wv_document
 	wv_map text_widths;
 	/* Computed styles shared by elements that declared the same, and anonymous boxes' styles: in styles. */
 	wv_map style_cache;
+	wv_expansion expansion;
 	wv_map anonymous_styles;
 	WV_VEC(uintptr_t) style_key;
 	wv_selector_list candidates;
@@ -2295,6 +2495,7 @@ struct wv_document
 	wv_pos client_pos;
 	wv_size size;
 	int layout_epoch;
+	int stretch_depth;
 	int last_render_width;
 	int next_sheet;
 	struct
@@ -2349,6 +2550,7 @@ typedef enum wv_scan_state
 	WV_SCAN_TEXT,
 	WV_SCAN_ATTRIBUTES,
 	WV_SCAN_RAW_TEXT,
+	WV_SCAN_ESCAPABLE_TEXT,
 	WV_SCAN_DELIMITED,
 	WV_SCAN_MARKUP_DECL,
 } wv_scan_state;
@@ -2369,6 +2571,9 @@ typedef struct wv_scanner
 	const char* close;
 	wv_token end_token;
 	bool got_tail;
+	bool svg_unclosed;
+	/* Where the title's or textarea's text being scanned ends. */
+	size_t text_end;
 } wv_scanner;
 
 /* The buffers grow in a. */

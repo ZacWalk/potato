@@ -188,6 +188,9 @@ typedef struct wv_device
 	void (*draw_text)(void* ctx, int x, int y, dd_string text, wv_font font, wv_color color);
 	/* Scales the image into pos. */
 	void (*draw_image)(void* ctx, const wv_image* image, wv_pos pos);
+	/* As draw_image, every pixel in color at the image's alpha: an icon drawn as a CSS mask. May be null, which draws
+	   no such icon. */
+	void (*draw_tinted_image)(void* ctx, const wv_image* image, wv_pos pos, wv_color color);
 	void (*draw_ellipse)(void* ctx, wv_pos pos, wv_color color, int line_width);
 	void (*fill_ellipse)(void* ctx, wv_pos pos, wv_color color);
 	void (*push_clip)(void* ctx, wv_pos pos);

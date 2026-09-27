@@ -424,6 +424,44 @@ static size_t find_close_tag(const wv_scanner* sc, size_t from)
 	return WV_NPOS;
 }
 
+/* Whether the '<' at i opens an svg element that has an end tag. */
+static bool opens_svg(const wv_scanner* sc, size_t i)
+{
+	if (i + 4 >= sc->len || !starts_ci(sc, i + 1, "svg") || (!scan_is_ws(sc->src[i + 4]) && sc->src[i + 4] != '>'))
+	{
+		return false;
+	}
+	size_t end = i + 4;
+	while (end < sc->len && sc->src[end] != '>')
+	{
+		++end;
+	}
+	return sc->src[end - 1] != '/';
+}
+
+/* Where the end tag of the svg element just opened is, past those of any inside it, or WV_NPOS. */
+static size_t find_svg_end(const wv_scanner* sc)
+{
+	uint32_t depth = 0;
+	for (size_t i = sc->pos; i + 5 <= sc->len; ++i)
+	{
+		if (sc->src[i] != '<')
+		{
+			continue;
+		}
+		if (sc->src[i + 1] != '/')
+		{
+			depth += opens_svg(sc, i) ? 1 : 0;
+		}
+		else if (starts_ci(sc, i + 2, "svg") &&
+		         (i + 5 == sc->len || scan_is_ws(sc->src[i + 5]) || sc->src[i + 5] == '>') && depth-- == 0)
+		{
+			return i;
+		}
+	}
+	return WV_NPOS;
+}
+
 static size_t find_cs(const wv_scanner* sc, const char* what, size_t from)
 {
 	const size_t n = strlen(what);
@@ -521,8 +559,9 @@ static uint32_t numeric_character(uint32_t cp)
 	return cp;
 }
 
-/* pos is just past '&'. Appends the replacement to the decoded buffer, or the ampersand when it names nothing. */
-static bool decode_entity(wv_scanner* sc)
+/* pos is just past '&'. Appends the replacement to the decoded buffer, or the ampersand when it names nothing. In an
+   attribute a name that '=' follows, and no ';', is an address's parameter: "?a=1&copy=2" keeps it as written. */
+static bool decode_entity(wv_scanner* sc, bool in_attribute)
 {
 	const size_t start = sc->pos;
 	if (peek(sc) == '#')
@@ -561,7 +600,8 @@ static bool decode_entity(wv_scanner* sc)
 		}
 		if (p > sc->pos)
 		{
-			const uint32_t cp = lookup_entity(sc->src + sc->pos, p - sc->pos);
+			const bool parameter = in_attribute && p < sc->len && sc->src[p] == '=';
+			const uint32_t cp = parameter ? 0 : lookup_entity(sc->src + sc->pos, p - sc->pos);
 			if (cp)
 			{
 				if (p < sc->len && sc->src[p] == ';')
@@ -580,6 +620,7 @@ static bool decode_entity(wv_scanner* sc)
 }
 
 static wv_token scan_tag(wv_scanner* sc);
+static wv_token scan_run(wv_scanner* sc, bool markup);
 
 static wv_token scan_text(wv_scanner* sc)
 {
@@ -601,6 +642,13 @@ static wv_token scan_text(wv_scanner* sc)
 		}
 		return scan_tag(sc);
 	}
+	return scan_run(sc, true);
+}
+
+/* A word or a run of spaces, not at the end: a '<' ends a word where it may open markup. */
+static wv_token scan_run(wv_scanner* sc, bool markup)
+{
+	const char c0 = sc->src[sc->pos];
 	if (c0 != '&' && scan_is_ws(c0))
 	{
 		const size_t ws_start = sc->pos;
@@ -616,14 +664,14 @@ static wv_token scan_text(wv_scanner* sc)
 	{
 		sb_reset(&sc->decoded);
 		++sc->pos;
-		decode_entity(sc);
+		decode_entity(sc, false);
 		decoded = true;
 	}
 	const size_t start = sc->pos;
 	while (sc->pos < sc->len)
 	{
 		const char c = sc->src[sc->pos];
-		if (c == '<' || c == '&' || scan_is_ws(c))
+		if ((c == '<' && markup) || c == '&' || scan_is_ws(c))
 		{
 			break;
 		}
@@ -728,6 +776,8 @@ static wv_token scan_tag(wv_scanner* sc)
 }
 
 static wv_token scan_raw_text(wv_scanner* sc);
+static wv_token take_raw_text(wv_scanner* sc, size_t at);
+static wv_token scan_escapable_text(wv_scanner* sc);
 
 static wv_token enter_content(wv_scanner* sc)
 {
@@ -737,6 +787,25 @@ static wv_token enter_content(wv_scanner* sc)
 	{
 		sc->state = WV_SCAN_RAW_TEXT;
 		return scan_raw_text(sc);
+	}
+	/* An SVG's markup is kept whole, for the host to draw. Once one has no end, no other's is looked for. */
+	if (wv_eq(tag, "svg") && !sc->svg_unclosed)
+	{
+		const size_t at = find_svg_end(sc);
+		if (at != WV_NPOS)
+		{
+			sc->state = WV_SCAN_RAW_TEXT;
+			return take_raw_text(sc, at);
+		}
+		sc->svg_unclosed = true;
+	}
+	/* Here entities are read but tags are not, up to the matching close tag. */
+	if (wv_eq(tag, "title") || wv_eq(tag, "textarea"))
+	{
+		const size_t at = find_close_tag(sc, sc->pos);
+		sc->text_end = at == WV_NPOS ? sc->len : at;
+		sc->state = WV_SCAN_ESCAPABLE_TEXT;
+		return scan_escapable_text(sc);
 	}
 	sc->state = WV_SCAN_TEXT;
 	return scan_text(sc);
@@ -769,7 +838,7 @@ static void scan_attr_value(wv_scanner* sc)
 			}
 			wv_sb_add(&sc->decoded, sc->src + copied, sc->pos - copied);
 			++sc->pos;
-			decode_entity(sc);
+			decode_entity(sc, true);
 			copied = sc->pos;
 			continue;
 		}
@@ -809,7 +878,8 @@ static wv_token scan_attributes(wv_scanner* sc)
 		{
 			++sc->pos;
 			skip_ws(sc);
-			if (peek(sc) == '>')
+			/* These hold text whatever their start tag ends in. */
+			if (peek(sc) == '>' && !wv_value_in_list(wv_scanner_tag(sc), "script;style;textarea;title"))
 			{
 				++sc->pos;
 				sc->state = WV_SCAN_TEXT;
@@ -853,6 +923,38 @@ static wv_token scan_attributes(wv_scanner* sc)
 	}
 }
 
+/* Past the close tag at `at`, whose name is the current tag's. */
+static void skip_close_tag(wv_scanner* sc, size_t at)
+{
+	sc->pos = at + 2 + strlen(wv_scanner_tag(sc));
+	while (!at_end(sc) && sc->src[sc->pos] != '>')
+	{
+		++sc->pos;
+	}
+	if (!at_end(sc))
+	{
+		++sc->pos;
+	}
+}
+
+static wv_token scan_escapable_text(wv_scanner* sc)
+{
+	if (sc->pos >= sc->text_end)
+	{
+		if (!at_end(sc))
+		{
+			skip_close_tag(sc, sc->pos);
+		}
+		sc->state = WV_SCAN_TEXT;
+		return WV_TT_TAG_END;
+	}
+	const size_t len = sc->len;
+	sc->len = sc->text_end;
+	const wv_token t = scan_run(sc, false);
+	sc->len = len;
+	return t;
+}
+
 static wv_token scan_raw_text(wv_scanner* sc)
 {
 	if (sc->got_tail)
@@ -861,7 +963,11 @@ static wv_token scan_raw_text(wv_scanner* sc)
 		sc->state = WV_SCAN_TEXT;
 		return WV_TT_TAG_END;
 	}
-	const size_t at = find_close_tag(sc, sc->pos);
+	return take_raw_text(sc, find_close_tag(sc, sc->pos));
+}
+
+static wv_token take_raw_text(wv_scanner* sc, size_t at)
+{
 	set_value(sc, sc->pos, at == WV_NPOS ? sc->len : at);
 	if (at == WV_NPOS)
 	{
@@ -869,15 +975,7 @@ static wv_token scan_raw_text(wv_scanner* sc)
 	}
 	else
 	{
-		sc->pos = at + 2 + strlen(wv_scanner_tag(sc));
-		while (!at_end(sc) && sc->src[sc->pos] != '>')
-		{
-			++sc->pos;
-		}
-		if (!at_end(sc))
-		{
-			++sc->pos;
-		}
+		skip_close_tag(sc, at);
 	}
 	sc->got_tail = true;
 	return WV_TT_DATA;
@@ -951,6 +1049,7 @@ wv_token wv_scanner_next(wv_scanner* sc)
 	case WV_SCAN_TEXT: return scan_text(sc);
 	case WV_SCAN_ATTRIBUTES: return scan_attributes(sc);
 	case WV_SCAN_RAW_TEXT: return scan_raw_text(sc);
+	case WV_SCAN_ESCAPABLE_TEXT: return scan_escapable_text(sc);
 	case WV_SCAN_DELIMITED: return scan_delimited(sc);
 	case WV_SCAN_MARKUP_DECL: return scan_markup_decl(sc);
 	}
@@ -968,10 +1067,10 @@ typedef struct wv_parser
 	/* The one body, once one has begun, and whether a head has: HTML keeps one of each. */
 	wv_element* body;
 	bool head_seen;
-	/* The element the current start tag's attributes go to: NULL for a tag that is ignored, and for none. A body
-	   that is begun again takes the attributes it does not already have (attr_merge). */
+	/* The element the current start tag's attributes go to: NULL for a tag that is ignored, and for none. */
 	wv_element* attr_target;
-	bool attr_merge;
+	/* A space in a table has just been read, that belongs before it if text follows. */
+	bool table_space;
 } wv_parser;
 
 typedef struct tag_type
@@ -997,6 +1096,8 @@ static const tag_type g_tag_types[] = {
 	{"base", WV_EL_BASE},
 	{"body", WV_EL_BODY},
 	{"div", WV_EL_DIV},
+	{"input", WV_EL_FIELD},
+	{"select", WV_EL_FIELD},
 	{"script", WV_EL_SCRIPT},
 	{"font", WV_EL_FONT},
 	{"svg", WV_EL_SVG},
@@ -1011,6 +1112,7 @@ typedef struct stop_tags
 static const stop_tags g_stop_tags[] = {
 	{"body;head", "html"},
 	{"td;th;tr;tbody;thead;tfoot", "table"},
+	{"table", ""},
 };
 
 typedef struct omitted_end_tags
@@ -1020,22 +1122,38 @@ typedef struct omitted_end_tags
 } omitted_end_tags;
 
 static const omitted_end_tags g_omitted_end_tags[] = {
-	{"li", "li"},
-	{"dt", "dt;dd"},
-	{"dd", "dt;dd"},
-	{"rb", "rb;rt;rtc;rp"},
-	{"rt", "rb;rt;rtc;rp"},
-	{"rtc", "rb;rt;rtc;rp"},
-	{"rp", "rb;rt;rtc;rp"},
-	{"optgroup", "optgroup"},
-	{"option", "optgroup;option"},
-	{"thead", "tbody;tfoot"},
-	{"tbody", "tbody;tfoot"},
-	{"tfoot", "tbody;tfoot"},
-	{"tr", "tr"},
-	{"td", "td;th"},
-	{"th", "td;th"},
+	{"rb", "rb;rt;rtc;rp"}, {"rt", "rb;rt;rtc;rp"},   {"rtc", "rb;rt;rtc;rp"},
+	{"rp", "rb;rt;rtc;rp"}, {"optgroup", "optgroup"}, {"option", "optgroup;option"},
 };
+
+/* The start of one of tags closes the outermost of closes that is open, and what lies in it, looking no further out
+   than an element in stops. */
+typedef struct closing_start
+{
+	const char* tags;
+	const char* closes;
+	const char* stops;
+} closing_start;
+
+static const char g_table_scope[] = "html;table;template";
+/* An item's end may be left out whatever it holds, so long as no block other than a p or div is still open in it. */
+static const char g_item_scope[] =
+	"address;applet;article;aside;blockquote;body;button;caption;center;dd;details;dir;dl;dt;fieldset;figcaption;"
+	"figure;footer;form;h1;h2;h3;h4;h5;h6;header;hgroup;html;li;main;marquee;menu;nav;object;ol;pre;section;"
+	"summary;table;tbody;td;template;tfoot;th;thead;tr;ul";
+
+static const closing_start g_closing_starts[] = {
+	{"td;th", "td;th;caption;colgroup", g_table_scope},
+	{"tr", "tr;td;th;caption;colgroup", g_table_scope},
+	{"tbody;thead;tfoot;caption;colgroup", "tbody;thead;tfoot;tr;td;th;caption;colgroup", g_table_scope},
+	{"li", "li", g_item_scope},
+	{"dt;dd", "dt;dd", g_item_scope},
+};
+
+static const char g_table_parts[] = "caption;col;colgroup;tbody;td;tfoot;th;thead;tr";
+/* Where a table's own markup goes. Anything else found there goes before the table: HTML's foster parenting. */
+static const char g_table_context[] = "table;tbody;tfoot;thead;tr";
+static const char g_table_content[] = "caption;col;colgroup;script;style;tbody;td;template;tfoot;th;thead;tr";
 
 static const char g_void_elements[] =
 	"area;base;br;col;command;embed;hr;img;input;keygen;link;meta;param;source;track;wbr";
@@ -1074,6 +1192,43 @@ static const char* top_tag(const wv_parser* p)
 	return p->stack.len ? WV_BACK(&p->stack)->tag : wv_empty;
 }
 
+static bool in_table_context(const wv_parser* p)
+{
+	return wv_value_in_list(top_tag(p), g_table_context);
+}
+
+/* Before the innermost open table, or in what opened it when that is out of the tree. */
+static void foster_child(wv_parser* p, wv_element* el)
+{
+	uint32_t at = p->stack.len;
+	while (at > 0 && !wv_eq(p->stack.p[at - 1]->tag, "table"))
+	{
+		--at;
+	}
+	wv_element* table = at > 0 ? p->stack.p[at - 1] : NULL;
+	wv_element* parent = table ? table->parent : NULL;
+	if (parent == NULL)
+	{
+		wv_el_append_child(at > 1 ? p->stack.p[at - 2] : WV_BACK(&p->stack), el);
+		return;
+	}
+	if (!wv_el_append_child(parent, el))
+	{
+		return;
+	}
+	/* The table is the last there, or nearly. */
+	wv_element** children = parent->children.p;
+	for (uint32_t i = parent->children.len - 1; i > 0 && children[i] != table; i--)
+	{
+		children[i] = children[i - 1];
+		children[i - 1] = el;
+		if (children[i] == table)
+		{
+			break;
+		}
+	}
+}
+
 static void push_element(wv_parser* p, wv_element* el)
 {
 	if (el == NULL || p->stack.len == 0)
@@ -1084,8 +1239,15 @@ static void push_element(wv_parser* p, wv_element* el)
 	   an element joins the deepest element allowed, as its sibling would, rather than going deeper: the cascade,
 	   layout and painting recurse through the tree, and the tree's depth must not be the page's to choose. The stack
 	   keeps every open element, so end tags still match. */
-	wv_element* parent = p->stack.len >= WV_MAX_TREE_DEPTH ? p->stack.p[WV_MAX_TREE_DEPTH - 1] : WV_BACK(&p->stack);
-	wv_el_append_child(parent, el);
+	if (el->tag != NULL && el->tag[0] != '\0' && in_table_context(p) && !wv_value_in_list(el->tag, g_table_content))
+	{
+		foster_child(p, el);
+	}
+	else
+	{
+		wv_element* parent = p->stack.len >= WV_MAX_TREE_DEPTH ? p->stack.p[WV_MAX_TREE_DEPTH - 1] : WV_BACK(&p->stack);
+		wv_el_append_child(parent, el);
+	}
 	WV_PUSH(p->a, &p->stack, el);
 }
 
@@ -1138,6 +1300,29 @@ static void close_omitted_end(wv_parser* p, const char* tag)
 	{
 		return;
 	}
+	for (size_t i = 0; i < sizeof g_closing_starts / sizeof g_closing_starts[0]; i++)
+	{
+		const closing_start* start = &g_closing_starts[i];
+		if (!wv_value_in_list(tag, start->tags))
+		{
+			continue;
+		}
+		uint32_t len = p->stack.len;
+		for (uint32_t k = p->stack.len; k-- > 0;)
+		{
+			const char* open = p->stack.p[k]->tag;
+			if (wv_value_in_list(open, start->closes))
+			{
+				len = k;
+			}
+			if (wv_value_in_list(open, start->stops))
+			{
+				break;
+			}
+		}
+		p->stack.len = len;
+		return;
+	}
 	for (size_t i = 0; i < sizeof g_omitted_end_tags / sizeof g_omitted_end_tags[0]; i++)
 	{
 		if (wv_eq(top_tag(p), g_omitted_end_tags[i].tag) && wv_value_in_list(tag, g_omitted_end_tags[i].followed_tags))
@@ -1148,23 +1333,46 @@ static void close_omitted_end(wv_parser* p, const char* tag)
 	}
 }
 
-/* HTML's close a p element: the open p in button scope of a start tag from g_closes_paragraph is closed with everything
-   opened inside it. */
-static void close_paragraph(wv_parser* p)
+/* The start of a table's part ends what was moved out of the table, and is still open: "<table><div><tr>". */
+static void close_fostered(wv_parser* p)
 {
 	for (uint32_t i = p->stack.len; i-- > 0;)
 	{
-		const char* t = p->stack.p[i]->tag;
-		if (wv_eq(t, "p"))
+		const char* open = p->stack.p[i]->tag;
+		if (wv_value_in_list(open, g_table_context))
 		{
-			p->stack.len = i;
+			p->stack.len = i + 1;
 			return;
 		}
-		if (wv_value_in_list(t, g_scope_stops))
+		if (wv_value_in_list(open, "td;th;caption;colgroup;template;html"))
 		{
 			return;
 		}
 	}
+}
+
+/* HTML's close a p element: the open p in button scope of a start tag from g_closes_paragraph is closed with everything
+   opened inside it. */
+static void close_paragraph(wv_parser* p)
+{
+	/* Most often none is open, so the scope is looked at only once one is found. */
+	uint32_t at = p->stack.len;
+	while (at > 0 && !wv_eq(p->stack.p[at - 1]->tag, "p"))
+	{
+		--at;
+	}
+	if (at == 0)
+	{
+		return;
+	}
+	for (uint32_t i = p->stack.len; i > at; i--)
+	{
+		if (wv_value_in_list(p->stack.p[i - 1]->tag, g_scope_stops))
+		{
+			return;
+		}
+	}
+	p->stack.len = at - 1;
 }
 
 /* Begins the body that content under the root takes. */
@@ -1197,6 +1405,10 @@ static void open_omitted_start(wv_parser* p, const char* tag)
 			parse_tag_start(p, "tbody");
 		}
 	}
+	else if (wv_value_in_list(tag, "td;th") && in_table_context(p) && !wv_eq(top_tag(p), "tr"))
+	{
+		parse_tag_start(p, "tr");
+	}
 }
 
 static wv_element* parse_tag_start(wv_parser* p, const char* tag)
@@ -1210,7 +1422,6 @@ static wv_element* parse_tag_start(wv_parser* p, const char* tag)
 	/* One body: a later body start tag adds the attributes it lacks. One head, before the body: a later one is ignored. */
 	if (wv_ieq(tag, "body") && p->body != NULL)
 	{
-		p->attr_merge = true;
 		return p->body;
 	}
 	if (wv_ieq(tag, "head") && (p->head_seen || p->body != NULL))
@@ -1240,10 +1451,24 @@ static wv_element* parse_tag_start(wv_parser* p, const char* tag)
 			open_implicit_body(p);
 		}
 	}
+	/* What a table's columns cannot hold ends them, and a table that starts among another's parts ends that one. */
+	if (wv_eq(top_tag(p), "colgroup") && !wv_value_in_list(tag, "col;template"))
+	{
+		pop_element(p);
+	}
+	if (wv_ieq(tag, "table") && in_table_context(p))
+	{
+		pop_element_to(p, "table", wv_empty);
+	}
 	wv_element* el = create_element(p, tag);
 	if (el == NULL)
 	{
 		return NULL;
+	}
+	/* A form around a table's rows has nothing in it, and shows nothing. */
+	if (wv_ieq(tag, "form") && in_table_context(p))
+	{
+		return el;
 	}
 	if (wv_ieq(tag, "head"))
 	{
@@ -1258,6 +1483,10 @@ static wv_element* parse_tag_start(wv_parser* p, const char* tag)
 		close_paragraph(p);
 	}
 	close_omitted_end(p, tag);
+	if (wv_value_in_list(tag, g_table_parts))
+	{
+		close_fostered(p);
+	}
 	open_omitted_start(p, tag);
 	push_element(p, el);
 	return el;
@@ -1279,7 +1508,9 @@ static void parse_tag_end(wv_parser* p, const char* tag)
 		pop_element(p);
 		return;
 	}
-	const char* stop = wv_empty;
+	/* Any other end tag closes nothing beyond the cell or other scope it is in: a stray </div> in a cell leaves the
+	   table alone. */
+	const char* stop = g_scope_stops;
 	for (size_t i = 0; i < sizeof g_stop_tags / sizeof g_stop_tags[0]; i++)
 	{
 		if (wv_value_in_list(tag, g_stop_tags[i].tags))
@@ -1308,10 +1539,21 @@ static void parse_word(wv_parser* p, const char* val, size_t n)
 	{
 		open_implicit_body(p);
 	}
-	if (p->stack.len)
+	if (p->stack.len == 0)
+	{
+		return;
+	}
+	if (!in_table_context(p))
 	{
 		wv_el_append_text(WV_BACK(&p->stack), val, n);
+		return;
 	}
+	if (p->table_space)
+	{
+		p->table_space = false;
+		foster_child(p, wv_el_make_text(WV_BACK(&p->stack), WV_EL_SPACE, " ", 1));
+	}
+	foster_child(p, wv_el_make_text(WV_BACK(&p->stack), WV_EL_TEXT, val, n));
 }
 
 static void parse_space(wv_parser* p, const char* val, size_t n)
@@ -1319,6 +1561,7 @@ static void parse_space(wv_parser* p, const char* val, size_t n)
 	pop_void_element(p);
 	if (p->stack.len)
 	{
+		p->table_space = in_table_context(p);
 		wv_el_append_space(WV_BACK(&p->stack), val, n);
 	}
 }
@@ -1334,6 +1577,21 @@ static bool attr_present(const wv_element* el, const char* name)
 {
 	static const char absent[] = "";
 	return wv_el_get_attr(el, name, absent) != absent;
+}
+
+/* Whether the open element is SVG's or MathML's, looked for only as deep as formulas nest. */
+static bool takes_empty_tags(const wv_parser* p)
+{
+	const uint32_t deepest = 64;
+	const uint32_t outermost = p->stack.len > deepest ? p->stack.len - deepest : 0;
+	for (uint32_t i = p->stack.len; i-- > outermost;)
+	{
+		if (wv_value_in_list(p->stack.p[i]->tag, "svg;math"))
+		{
+			return true;
+		}
+	}
+	return false;
 }
 
 static void parse_stream(wv_scanner* sc, wv_parser* p)
@@ -1362,7 +1620,7 @@ static void parse_stream(wv_scanner* sc, wv_parser* p)
 			/* Markup declarations not modelled arrive as "!name". */
 			const char* tag = wv_scanner_tag(sc);
 			p->attr_target = NULL;
-			p->attr_merge = false;
+			p->table_space = false;
 			if (tag[0] && tag[0] != '!')
 			{
 				p->attr_target = parse_tag_start(p, tag);
@@ -1370,15 +1628,24 @@ static void parse_stream(wv_scanner* sc, wv_parser* p)
 			break;
 		}
 		case WV_TT_TAG_END_EMPTY:
+			p->attr_target = NULL;
+			/* The slash means something in SVG and MathML alone: "<div/>" opens a div. */
+			if (takes_empty_tags(p))
+			{
+				parse_tag_end(p, wv_scanner_tag(sc));
+			}
+			break;
 		case WV_TT_TAG_END:
 			p->attr_target = NULL;
+			p->table_space = false;
 			parse_tag_end(p, wv_scanner_tag(sc));
 			break;
 		case WV_TT_ATTR:
 			if (p->attr_target != NULL)
 			{
 				const char* name = wv_scanner_attr(sc);
-				if (!p->attr_merge || !attr_present(p->attr_target, name))
+				/* An attribute keeps the first value given, in one tag and where a body is begun again. */
+				if (!attr_present(p->attr_target, name))
 				{
 					wv_el_set_attr(p->attr_target, name, strlen(name), sc->value, sc->value_len);
 				}
@@ -1919,6 +2186,7 @@ static void build_layout_tree(wv_document* doc)
 	doc->layout_root = NULL;
 	memset(&doc->fixed_boxes, 0, sizeof doc->fixed_boxes);
 	dd_arena_free(&doc->boxes);
+	doc->empty_cells = 0;
 	wv_map_clear(&doc->anonymous_styles);
 	if (doc->root)
 	{
@@ -1946,6 +2214,7 @@ static void update_styles(wv_document* doc)
 	doc->layout_root = NULL;
 	dd_arena_free(&doc->styles);
 	memset(&doc->style_cache, 0, sizeof doc->style_cache);
+	memset(&doc->expansion, 0, sizeof doc->expansion);
 	memset(&doc->anonymous_styles, 0, sizeof doc->anonymous_styles);
 	forget_styles(doc->root);
 	wv_ancestor_filter filter;

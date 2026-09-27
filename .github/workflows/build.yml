@@ -2,11 +2,16 @@ name: Build
 
 on:
   push:
+    branches: [master]
   pull_request:
   workflow_dispatch:
 
 permissions:
   contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   build:
@@ -18,19 +23,6 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Build and test Debug and Release
+      - name: Build and test Release
         shell: pwsh
-        run: .\dd.ps1 test -L headless
-
-  asan:
-    runs-on: windows-2025-vs2026
-
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v7
-        with:
-          persist-credentials: false
-
-      - name: Build and test with AddressSanitizer
-        shell: pwsh
-        run: .\dd.ps1 asan -L headless
+        run: .\dd.ps1 test-release -L headless

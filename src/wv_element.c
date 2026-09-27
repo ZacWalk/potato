@@ -38,7 +38,7 @@ wv_element* wv_element_make(wv_document* doc, wv_element_type type, const char* 
 	return el;
 }
 
-static wv_element* element_make_n(wv_element* parent, wv_element_type type, const char* p, size_t n)
+wv_element* wv_el_make_text(wv_element* parent, wv_element_type type, const char* p, size_t n)
 {
 	wv_element* el = wv_element_make(parent->doc, type, NULL);
 	if (el)
@@ -137,7 +137,7 @@ bool wv_el_append_space(wv_element* el, const char* p, size_t n)
 	}
 	else
 	{
-		wv_el_append_child(el, element_make_n(el, WV_EL_SPACE, p, n));
+		wv_el_append_child(el, wv_el_make_text(el, WV_EL_SPACE, p, n));
 	}
 	return true;
 }
@@ -150,7 +150,7 @@ bool wv_el_append_text(wv_element* el, const char* p, size_t n)
 	}
 	else
 	{
-		wv_el_append_child(el, element_make_n(el, WV_EL_TEXT, p, n));
+		wv_el_append_child(el, wv_el_make_text(el, WV_EL_TEXT, p, n));
 	}
 	return true;
 }
@@ -325,7 +325,8 @@ static bool nth_matches(int idx, int num, int off)
 	if (num != 0)
 	{
 		/* An+B matches when (idx - B) is a non-negative multiple of A, which for a negative A counts back. */
-		return (idx - off) % num == 0 && (idx - off) / num >= 0;
+		const int64_t steps = (int64_t)idx - off;
+		return steps % num == 0 && steps / num >= 0;
 	}
 	return idx == off;
 }
@@ -468,13 +469,14 @@ int wv_el_select_compound(wv_element* el, const wv_element_selector* sel, bool a
 				res |= WV_SELECT_MATCH_PSEUDO_CLASS;
 				break;
 			}
-			if (!el->parent)
-			{
-				return WV_SELECT_NO_MATCH;
-			}
 			{
 				const wv_element* parent = el->parent;
 				const int pseudo = sa->pseudo;
+				/* The root has no siblings to be counted among. */
+				if (!parent && pseudo >= WV_PSEUDO_CLASS_ONLY_CHILD && pseudo <= WV_PSEUDO_CLASS_NTH_LAST_OF_TYPE)
+				{
+					return WV_SELECT_NO_MATCH;
+				}
 				switch (pseudo)
 				{
 				case WV_PSEUDO_CLASS_ONLY_CHILD:
@@ -555,7 +557,7 @@ int wv_el_select_compound(wv_element* el, const wv_element_selector* sel, bool a
 					break;
 				}
 				case WV_PSEUDO_CLASS_ROOT:
-					if (el->parent && el->parent->parent)
+					if (parent)
 					{
 						return WV_SELECT_NO_MATCH;
 					}
@@ -801,15 +803,15 @@ static void add_text(wv_element* el, const char* txt, size_t n)
 		{
 			if (i > word)
 			{
-				wv_el_append_child(el, element_make_n(el, WV_EL_TEXT, txt + word, i - word));
+				wv_el_append_child(el, wv_el_make_text(el, WV_EL_TEXT, txt + word, i - word));
 			}
-			wv_el_append_child(el, element_make_n(el, WV_EL_SPACE, txt + i, 1));
+			wv_el_append_child(el, wv_el_make_text(el, WV_EL_SPACE, txt + i, 1));
 			word = i + 1;
 		}
 	}
 	if (n > word)
 	{
-		wv_el_append_child(el, element_make_n(el, WV_EL_TEXT, txt + word, n - word));
+		wv_el_append_child(el, wv_el_make_text(el, WV_EL_TEXT, txt + word, n - word));
 	}
 }
 
@@ -1092,8 +1094,8 @@ void wv_el_apply_stylesheet(wv_element* el, const wv_css* styles, wv_ancestor_fi
 	case WV_EL_TEXT:
 	case WV_EL_SPACE:
 	case WV_EL_STYLE:
-	case WV_EL_SCRIPT:
-	case WV_EL_SVG: return;
+	case WV_EL_SCRIPT: return;
+	case WV_EL_SVG:
 	case WV_EL_HTML:
 	case WV_EL_ANCHOR:
 	case WV_EL_BASE:
@@ -1102,6 +1104,7 @@ void wv_el_apply_stylesheet(wv_element* el, const wv_css* styles, wv_ancestor_fi
 	case WV_EL_CDATA:
 	case WV_EL_COMMENT:
 	case WV_EL_DIV:
+	case WV_EL_FIELD:
 	case WV_EL_FONT:
 	case WV_EL_IMAGE:
 	case WV_EL_LINK:
@@ -1344,6 +1347,75 @@ const char* wv_el_get_style_property(const wv_element* el, wv_prop name, bool in
 	return wv_el_substitute_vars(el, found);
 }
 
+/* Adds s to a data: URL, which ends at a '#' and reads "%xx" as a byte. */
+static void add_escaped(wv_sb* b, const char* s, bool quoted)
+{
+	for (; *s; s++)
+	{
+		switch (*s)
+		{
+		case '%': wv_sb_adds(b, "%25"); break;
+		case '#': wv_sb_adds(b, "%23"); break;
+		case '"': wv_sb_adds(b, quoted ? "&quot;" : "\""); break;
+		default: wv_sb_addc(b, *s); break;
+		}
+	}
+}
+
+static void add_svg_attr(wv_sb* b, const char* name, const char* value)
+{
+	wv_sb_addc(b, ' ');
+	add_escaped(b, name, true);
+	wv_sb_adds(b, "=\"");
+	add_escaped(b, value, true);
+	wv_sb_addc(b, '"');
+}
+
+const char* wv_el_svg_url(wv_element* el)
+{
+	const wv_color color = el->css->inherited.color;
+	const char* fill = el->css->inherited.fill;
+	for (size_t i = 0; i < sizeof el->svg_urls / sizeof el->svg_urls[0]; i++)
+	{
+		const wv_svg_url* made = &el->svg_urls[i];
+		if (made->url && wv_eq(made->fill, fill) && memcmp(&made->color, &color, sizeof color) == 0)
+		{
+			return made->url;
+		}
+	}
+
+	wv_document* doc = el->doc;
+	const dd_arena_mark mark = dd_arena_save(&doc->scratch);
+	wv_sb b;
+	wv_sb_init(&b, &doc->scratch);
+	wv_sb_adds(&b, "data:image/svg+xml,<svg");
+	for (uint32_t i = 0; i < el->attrs.len; i++)
+	{
+		const char* name = el->attrs.p[i].name;
+		if (!wv_ieq(name, "color") && !(fill[0] && wv_ieq(name, "fill")))
+		{
+			add_svg_attr(&b, name, el->attrs.p[i].value);
+		}
+	}
+	char hex[16];
+	snprintf(hex, sizeof hex, "#%02x%02x%02x", color.red, color.green, color.blue);
+	add_svg_attr(&b, "color", hex);
+	if (fill[0])
+	{
+		add_svg_attr(&b, "fill", fill);
+	}
+	wv_sb_addc(&b, '>');
+	add_escaped(&b, el->text, false);
+	wv_sb_adds(&b, "</svg>");
+	const char* url = wv_strdup(&doc->arena, wv_sb_str(&b));
+	dd_arena_restore(&doc->scratch, mark);
+
+	el->svg_urls[1] = el->svg_urls[0];
+	el->svg_urls[0] = (wv_svg_url){url, fill, color};
+	wv_doc_load_image(doc, url, wv_empty);
+	return url;
+}
+
 void wv_el_parse_styles(wv_element* el)
 {
 	if (wv_el_is_text(el))
@@ -1369,6 +1441,10 @@ void wv_el_parse_styles(wv_element* el)
 	{
 		wv_doc_load_image(doc, cs->bg.image, cs->bg.baseurl ? cs->bg.baseurl : wv_empty);
 	}
+	if (cs->mask)
+	{
+		wv_doc_load_image(doc, cs->mask->image, cs->mask->baseurl);
+	}
 
 	for (uint32_t i = 0; i < el->children.len; i++)
 	{
@@ -1379,6 +1455,10 @@ void wv_el_parse_styles(wv_element* el)
 	{
 		el->loaded = true;
 		wv_doc_load_image(doc, el->src, wv_empty);
+	}
+	else if (el->type == WV_EL_SVG)
+	{
+		(void)wv_el_svg_url(el);
 	}
 }
 
@@ -1513,10 +1593,8 @@ void wv_el_add_presentational_hints(wv_element* el)
 	}
 	else if (type == WV_EL_SVG)
 	{
-		const char* width = wv_el_get_attr(el, "width", wv_empty);
-		hint(el, "width", width[0] ? width : "24px");
-		const char* height = wv_el_get_attr(el, "height", wv_empty);
-		hint(el, "height", height[0] ? height : "24px");
+		hint_attr(el, "width", "width");
+		hint_attr(el, "height", "height");
 	}
 	else if (type == WV_EL_FONT)
 	{
@@ -1625,6 +1703,7 @@ static void get_text(const wv_element* el, wv_sb* out)
 	case WV_EL_BODY:
 	case WV_EL_BREAK:
 	case WV_EL_DIV:
+	case WV_EL_FIELD:
 	case WV_EL_FONT:
 	case WV_EL_IMAGE:
 	case WV_EL_LINK:
@@ -1946,7 +2025,9 @@ const char* wv_el_list_marker_text(const wv_element* el, int n, dd_arena* a)
 	case WV_LIST_STYLE_TYPE_NONE:
 	case WV_LIST_STYLE_TYPE_DISC:
 	case WV_LIST_STYLE_TYPE_CIRCLE:
-	case WV_LIST_STYLE_TYPE_SQUARE: return wv_empty;
+	case WV_LIST_STYLE_TYPE_SQUARE:
+	case WV_LIST_STYLE_TYPE_DISCLOSURE_CLOSED:
+	case WV_LIST_STYLE_TYPE_DISCLOSURE_OPEN: return wv_empty;
 	case WV_LIST_STYLE_TYPE_DECIMAL_LEADING_ZERO: wv_sb_addf(&text, n >= 0 && n < 10 ? "0%d" : "%d", n); break;
 	case WV_LIST_STYLE_TYPE_LOWER_ALPHA:
 	case WV_LIST_STYLE_TYPE_LOWER_LATIN:

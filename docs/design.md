@@ -20,6 +20,8 @@ its agent tools are in [mcp.md](mcp.md), its commands and rules in [AGENTS.md](.
 | `wv_block.c` | the formatting contexts' dispatch, block layout and the layout memo |
 | `wv_inline.c`, `wv_flex.c`, `wv_grid.c`, `wv_table.c` | the other formatting contexts |
 | `wv_paint.c` | the paint order, the display list, hit testing |
+| `wv_draw.c` | backgrounds, masks, gradients, borders, rounded corners and list markers, on the device's few calls |
+| `wv_field.c` | form controls: their sizes and how they are drawn |
 | `wv_core.c` | vectors, maps and strings in arenas, lengths, colours, charsets, the host global |
 | `res/master.css` | the user-agent stylesheet, compiled into webvis |
 | `pt_main.c` | `main`: a console mode, or the run |
@@ -27,6 +29,7 @@ its agent tools are in [mcp.md](mcp.md), its commands and rules in [AGENTS.md](.
 | `pt_views.c` | commands, menus, appearance, views, and the handler of every post |
 | `pt_page.c` | the page: layout at the window's width and zoom, paint, find, scrolling, hit testing |
 | `pt_host.c` | `wv_host` and `wv_device`: fonts, the word cache, images, `data:` URLs, resource downloads |
+| `pt_svg.c` | SVG pictures, rasterised to images |
 | `pt_capture.c` | `--layout:`, `--render:` and PNG files |
 | `pt_agent.c` | the MCP tools |
 | `pt_url.c` | URLs and paths, zoom levels, bookmarks, address suggestions |
@@ -66,17 +69,21 @@ its agent tools are in [mcp.md](mcp.md), its commands and rules in [AGENTS.md](.
   answered once; a second answer, or one for an index the document never made, is dropped and its image released.
   An answer names where it came from after redirects, and a stylesheet's own URLs and imports resolve against that.
   The `images` map holds null for an image on its way, so each URL is asked for once.
-- **Images**: a `wv_image` is a record from the allocator that owns its pixels: a decoded `pf_image_block`, or an
-  SVG's stand-in, a grey box crossed at the size the SVG names (300 by 150 if none, at most 2048 a side). It is put in
-  a texture table when it is made, `pf_textures()` in a run or the standalone table in a console mode, remembers which,
-  and `release_image` takes it out of that table and frees it
-  ([draw.md](../../libdesktop/docs/draw.md#surfaces-and-textures)).
-- **Fonts**: `host_create_font` keeps one entry for each family, size, weight and style, and answers its index plus
-  one, or 0 when all 1024 are taken; `destroy_font` does nothing, so a handle holds across documents and the word
-  cache can key on it. An entry keeps up to 16 faces made for other device scales; past that, each draw asks the text
-  cache for one.
+- **Images**: a `wv_image` is a record from the allocator that owns its pixels, a decoded `pf_image_block`, or an SVG's
+  source, drawn by `pt_svg_draw` at the size it is shown. A drawing, and a picture tinted for a mask, keeps its last 8
+  sizes and tints as textures (`image_variant`), at most 2048 a side: a larger one is stretched. One used in the
+  current recording is never dropped, since the frame still draws it, so a page showing more keeps up to 32; past that,
+  the nearest size of the same tint is drawn instead. An SVG that cannot be drawn is a stand-in, a grey box crossed at
+  the size it names (300 by 150 if none, at most 2048 a side). Each picture is put in a texture table when it is made,
+  `pf_textures()` in a run or the standalone table in a console mode, remembers which, and `release_image` takes it
+  out of that table and frees it ([draw.md](../../libdesktop/docs/draw.md#surfaces-and-textures)).
+- **Fonts**: `host_create_font` keeps one entry for each family, size, weight and style, and answers its index plus one;
+  with all 1024 taken, a further font shows in the entry nearest in size, then weight. `destroy_font` does nothing, so a
+  handle holds across documents and the word cache can key on it. An entry keeps up to 16 faces made for other device
+  scales; past that, each draw asks the text cache for one.
 - **The word cache**: an open-addressing table of widths keyed on the text, the font and the text cache, its words in
-  `word_arena`, emptied once it counts 200000 words. Text is measured with the unscaled face.
+  `word_arena`, emptied once it counts 200000 words or 16 MB of them. A run over 1024 bytes is measured each time and
+  not kept. Text is measured with the unscaled face.
 - **Scratch files**: a resource download writes into a file in the system's temporary folder (`pt_scratch_file`),
   counted by reference: the job holds one, a callback writing to it holds its own while it writes, and the last
   release deletes it.
@@ -189,9 +196,13 @@ strand's tasks after the run, and `pt_host_shutdown` frees what no document took
 - **The layout memo**: a box that holds its floats keeps its last layout in `boxes`, keyed on the width, the pass and
   the document's `layout_epoch`, and reuses it when asked the same. `wv_document_set_client` moves the epoch whenever
   the client rectangle changes, and `wv_box_mark_dirty` voids a box's memo and its ancestors'.
+  A flex row's item also keeps the two widths its row measured it at (`measure_row_item`): its own layout replaces its
+  memo, and measuring it again each time would double the work at every level of nested rows.
+  A box also keeps its width at the last few widths it was measured at (`wv_box_measure`), for tables within tables.
+- **Text in a flex or grid container**: each run of text becomes one item, in an anonymous block (`wrap_item_text`).
 - **Images**: an arrival puts the image in the map, releasing any it replaces, marks the boxes that show it
-  (`wv_box_image_arrived`) and asks the view for a layout. A background image is clipped to the rectangle of one copy
-  (`wv_renderer_draw_background`), so `background-repeat` never fills the box.
+  (`wv_box_image_arrived`) and asks the view for a layout. `wv_renderer_draw_background` tiles
+  a background image over its box as `background-repeat` says.
 - **A clicked link**: `wv_doc_on_anchor_click` calls `wv_view.open` inside the pointer event, and `wv.h` asks the
   host to navigate later. `page_wv_open` keeps the address (`open_url`), and the canvas follows it once the
   document's call has returned (`follow_open_link`), since a page that loads at once (a local file,
@@ -218,6 +229,11 @@ strand's tasks after the run, and `pt_host_shutdown` frees what no document took
 - **The paint** fills the canvas white, then draws the document at the scroll offset, the find highlights over it and
   the scrollbar. If recording runs out of memory, the incomplete display list is not drawn and the next paint tries
   to record it again. If replay cannot retain a clip, it stops rather than drawing outside it.
+- **Clips** nest: a box draws within every box around it that hides its overflow. An absolutely placed box escapes the
+  clips between it and its containing block, a fixed one all of them, and what is clipped away is not hit either. The
+  root's overflow is the window's, and the body's too when the root sets none.
+- **Limits on a page's work**: a page's spans add at most 1000000 empty table cells (`WV_TABLE_MAX_EMPTY`), and a
+  drawing stops at its budget of steps, which its shapes and its stylesheet's selectors both spend (`pt_svg.c`).
 - **Traps**: text is measured with the unscaled face and drawn with a face made for the device's scale, so a drawn
   run need not be its measured width times the scale. A restyle that needs layout is laid out by `wv_document_draw`
   at the last width, without the gutter's decision, the anchor or find.
@@ -236,13 +252,15 @@ strand's tasks after the run, and `pt_host_shutdown` frees what no document took
   Back and Forward still go to the pages beside it. An error or an empty body shows the error as plain text; a
   plain-text type is shown as plain text. The HTTP status is not read, so an error status shows the server's body.
 - **History**: `pt_navigate` resolves a link's address against the page's and copies it into the scratch arena before
-  anything moves, since the address may be one of the history's own entries. It keeps the scroll position in the
-  current entry (`remember_scroll`), drops the entries ahead, and adds one unless it repeats the current; at 256 the
-  oldest goes. An address of `PT_URL_CAP` bytes or more is refused before the history changes. Back, forward and reload
-  copy their entry's address the same way (`move_in_history`), and back and forward keep the position too.
+  anything moves, since the address may be one of the history's own entries. It keeps the scroll position in the current
+  entry (`remember_scroll`), unless that entry's page is still loading, drops the entries ahead, and adds one unless it
+  repeats the current; at 256 the oldest goes. An address of `PT_URL_CAP` bytes or more is refused before the history
+  changes. Back, forward and reload copy their entry's address the same way (`move_in_history`), and back and forward
+  keep the position too.
 - **Addresses** are kept whole or not at all: `pt_url_copy` is the one copy into a `PT_URL_CAP` buffer, and it leaves
   its destination as it was when the address does not fit. The current address is set by `set_current_url`, which
-  empties it rather than cutting it short.
+  empties it rather than cutting it short. A typed `host:8080` is a host and its port (`pt_has_scheme`); in a link,
+  whatever comes before the colon is a scheme (`pt_is_absolute_url`).
 - **File URLs** decode once. `file_url_to_path` cuts the query and fragment before it decodes, so `%23` is a `#` in a
   name and only a literal `#` starts the fragment. A local target that has a `#`, a `?` or a query is written as a
   file URL with those escaped (`local_target`), so its delimiters stay its own; any other is a plain path.

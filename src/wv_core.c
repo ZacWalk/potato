@@ -837,7 +837,16 @@ int wv_length_calc_percent(const wv_length* l, int width)
 {
 	if (l->calc)
 	{
-		return wv_px_d((double)l->calc_percent / 100.0 * width + (double)l->calc_fixed);
+		double v = (double)l->calc_percent / 100.0 * width + (double)l->calc_fixed;
+		if (l->calc_has_hi)
+		{
+			v = fmin(v, (double)l->calc_hi.percent / 100.0 * width + (double)l->calc_hi.fixed);
+		}
+		if (l->calc_has_lo)
+		{
+			v = fmax(v, (double)l->calc_lo.percent / 100.0 * width + (double)l->calc_lo.fixed);
+		}
+		return wv_px_d(v);
 	}
 	if (!wv_length_is_predefined(l))
 	{
@@ -850,6 +859,12 @@ int wv_length_calc_percent(const wv_length* l, int width)
 	return 0;
 }
 
+static bool bound_eq(const wv_calc_bound* a, const wv_calc_bound* b)
+{
+	return a->percent == b->percent && a->fixed == b->fixed && a->em == b->em && a->rem == b->rem && a->vw == b->vw &&
+	       a->vh == b->vh;
+}
+
 bool wv_length_eq(const wv_length* a, const wv_length* b)
 {
 	if (a->predefined != b->predefined || a->calc != b->calc)
@@ -859,13 +874,23 @@ bool wv_length_eq(const wv_length* a, const wv_length* b)
 	if (a->calc)
 	{
 		return a->calc_percent == b->calc_percent && a->calc_fixed == b->calc_fixed && a->calc_em == b->calc_em &&
-		       a->calc_rem == b->calc_rem && a->calc_vw == b->calc_vw && a->calc_vh == b->calc_vh;
+		       a->calc_rem == b->calc_rem && a->calc_vw == b->calc_vw && a->calc_vh == b->calc_vh &&
+		       a->calc_has_lo == b->calc_has_lo && a->calc_has_hi == b->calc_has_hi &&
+		       (!a->calc_has_lo || bound_eq(&a->calc_lo, &b->calc_lo)) &&
+		       (!a->calc_has_hi || bound_eq(&a->calc_hi, &b->calc_hi));
 	}
 	if (a->predefined)
 	{
 		return a->predef_value == b->predef_value;
 	}
 	return a->value == b->value && a->units == b->units;
+}
+
+static void resolve_bound(wv_calc_bound* b, float font_size, float root_font_size, float vw, float vh)
+{
+	b->fixed = wv_px_clamp_f(b->fixed + b->em * (font_size - 16.0f) + b->rem * (root_font_size - 16.0f) +
+	                         b->vw * vw / 100.0f + b->vh * vh / 100.0f);
+	b->em = b->rem = b->vw = b->vh = 0;
 }
 
 void wv_length_resolve_calc(wv_length* l, float font_size, float root_font_size, float vw, float vh)
@@ -878,6 +903,13 @@ void wv_length_resolve_calc(wv_length* l, float font_size, float root_font_size,
 	                              l->calc_rem * (root_font_size - 16.0f) + l->calc_vw * vw / 100.0f +
 	                              l->calc_vh * vh / 100.0f);
 	l->calc_em = l->calc_rem = l->calc_vw = l->calc_vh = 0;
+	resolve_bound(&l->calc_lo, font_size, root_font_size, vw, vh);
+	resolve_bound(&l->calc_hi, font_size, root_font_size, vw, vh);
+}
+
+bool wv_is_calc(const char* text)
+{
+	return wv_starts(text, "calc(") || wv_starts(text, "min(") || wv_starts(text, "max(") || wv_starts(text, "clamp(");
 }
 
 float wv_resolve_term_to_px(float value, wv_css_units units)
@@ -908,7 +940,7 @@ float wv_resolve_term_to_px(float value, wv_css_units units)
 void wv_length_from_string(wv_length* l, const char* str, const char* predefs, int def)
 {
 	size_t len = strlen(str);
-	if (len > 5 && strncmp(str, "calc", 4) == 0)
+	if (wv_is_calc(str))
 	{
 		/* A calc() that does not read whole is refused like any other value. */
 		if (!wv_length_parse_calc(l, str))
@@ -993,16 +1025,120 @@ static void calc_skip(calc_reader* r)
 	}
 }
 
-static bool calc_sum_read(calc_reader* r, calc_sum* out);
+/* A sum held between bounds; the lower wins. */
+typedef struct calc_value
+{
+	calc_sum sum;
+	calc_sum lo;
+	calc_sum hi;
+	bool has_lo;
+	bool has_hi;
+} calc_value;
 
-static bool calc_factor(calc_reader* r, calc_sum* out)
+static calc_value calc_value_of(const calc_sum* sum)
+{
+	calc_value v;
+	memset(&v, 0, sizeof v);
+	v.sum = *sum;
+	return v;
+}
+
+static void calc_value_scale(calc_value* v, float f)
+{
+	calc_scale(&v->sum, f);
+	calc_scale(&v->lo, f);
+	calc_scale(&v->hi, f);
+	if (f < 0.0f)
+	{
+		const calc_value old = *v;
+		v->lo = old.hi;
+		v->hi = old.lo;
+		v->has_lo = old.has_hi;
+		v->has_hi = old.has_lo;
+	}
+}
+
+/* The sum of two values. Bounds on both sides cannot be kept apart: the right one is then its sum alone. */
+static void calc_value_add(calc_value* v, const calc_value* right, float sign)
+{
+	calc_value other = *right;
+	calc_value_scale(&other, sign);
+	if (!v->has_lo && !v->has_hi && (other.has_lo || other.has_hi))
+	{
+		const calc_value left = *v;
+		*v = other;
+		other = left;
+	}
+	calc_add(&v->sum, &other.sum, 1.0f);
+	calc_add(&v->lo, &other.sum, 1.0f);
+	calc_add(&v->hi, &other.sum, 1.0f);
+}
+
+/* Compares two sums of a single unit, the same in both: -1, 0 or 1, or 2 where only layout can tell. */
+static int calc_compare(const calc_sum* a, const calc_sum* b)
+{
+	const float x[7] = {a->number, a->percent, a->px, a->em, a->rem, a->vw, a->vh};
+	const float y[7] = {b->number, b->percent, b->px, b->em, b->rem, b->vw, b->vh};
+	int unit = -1;
+	for (int i = 0; i < 7; i++)
+	{
+		if (x[i] == y[i])
+		{
+			continue;
+		}
+		if (unit >= 0)
+		{
+			return 2;
+		}
+		unit = i;
+	}
+	return unit < 0 ? 0 : x[unit] < y[unit] ? -1 : 1;
+}
+
+/* v held at most (upper) or at least to a limit. Two limits of one side that cannot be compared keep the first. */
+static void calc_limit(calc_value* v, const calc_sum* limit, bool upper)
+{
+	bool* has = upper ? &v->has_hi : &v->has_lo;
+	calc_sum* bound = upper ? &v->hi : &v->lo;
+	const int tighter = upper ? -1 : 1;
+	if (!v->has_lo && !v->has_hi)
+	{
+		const int order = calc_compare(limit, &v->sum);
+		if (order != 2)
+		{
+			if (order == tighter)
+			{
+				v->sum = *limit;
+			}
+			return;
+		}
+	}
+	if (!*has || calc_compare(limit, bound) == tighter)
+	{
+		*bound = *limit;
+		*has = true;
+	}
+}
+
+static bool calc_sum_read(calc_reader* r, calc_value* out);
+
+static bool calc_function(const calc_reader* r, const char* name)
+{
+	const size_t n = strlen(name);
+	return r->len - r->pos >= n && wv_nicmp(r->text + r->pos, name, n) == 0;
+}
+
+static bool calc_factor(calc_reader* r, calc_value* out)
 {
 	calc_skip(r);
 	if (r->pos >= r->len)
 	{
 		return false;
 	}
-	if (r->text[r->pos] == '(' || (r->len - r->pos >= 5 && wv_nicmp(r->text + r->pos, "calc(", 5) == 0))
+	const bool is_min = calc_function(r, "min(");
+	const bool is_max = calc_function(r, "max(");
+	const bool is_clamp = calc_function(r, "clamp(");
+	if (is_min || is_max || is_clamp || r->text[r->pos] == '(' || calc_function(r, "calc("))
 	{
 		if (r->depth > 64)
 		{
@@ -1015,6 +1151,37 @@ static bool calc_factor(calc_reader* r, calc_sum* out)
 		r->pos++;
 		r->depth++;
 		bool ok = calc_sum_read(r, out);
+		int count = 1;
+		calc_sum least = out->sum;
+		while (ok && (is_min || is_max || is_clamp))
+		{
+			calc_skip(r);
+			if (r->pos >= r->len || r->text[r->pos] != ',')
+			{
+				break;
+			}
+			r->pos++;
+			calc_value next;
+			if (!calc_sum_read(r, &next))
+			{
+				ok = false;
+				break;
+			}
+			count++;
+			if (is_clamp && count == 2)
+			{
+				*out = next;
+			}
+			else
+			{
+				calc_limit(out, &next.sum, is_min || is_clamp);
+			}
+		}
+		if (ok && is_clamp)
+		{
+			ok = count == 3;
+			calc_limit(out, &least, false);
+		}
 		r->depth--;
 		if (!ok)
 		{
@@ -1037,17 +1204,18 @@ static bool calc_factor(calc_reader* r, calc_sum* out)
 	}
 
 	memset(out, 0, sizeof *out);
-	out->dimension = u != WV_CSS_UNITS_NONE;
+	calc_sum* sum = &out->sum;
+	sum->dimension = u != WV_CSS_UNITS_NONE;
 	switch (u)
 	{
-	case WV_CSS_UNITS_NONE: out->number = value; break;
-	case WV_CSS_UNITS_PERCENTAGE: out->percent = value; break;
-	case WV_CSS_UNITS_EM: out->em = value; break;
-	case WV_CSS_UNITS_REM: out->rem = value; break;
-	case WV_CSS_UNITS_VW: out->vw = value; break;
-	case WV_CSS_UNITS_VH: out->vh = value; break;
+	case WV_CSS_UNITS_NONE: sum->number = value; break;
+	case WV_CSS_UNITS_PERCENTAGE: sum->percent = value; break;
+	case WV_CSS_UNITS_EM: sum->em = value; break;
+	case WV_CSS_UNITS_REM: sum->rem = value; break;
+	case WV_CSS_UNITS_VW: sum->vw = value; break;
+	case WV_CSS_UNITS_VH: sum->vh = value; break;
 	case WV_CSS_UNITS_VMIN:
-	case WV_CSS_UNITS_VMAX: out->vw = value; break;
+	case WV_CSS_UNITS_VMAX: sum->vw = value; break;
 	case WV_CSS_UNITS_IN:
 	case WV_CSS_UNITS_CM:
 	case WV_CSS_UNITS_MM:
@@ -1056,12 +1224,12 @@ static bool calc_factor(calc_reader* r, calc_sum* out)
 	case WV_CSS_UNITS_PC:
 	case WV_CSS_UNITS_PX:
 	case WV_CSS_UNITS_DPI:
-	case WV_CSS_UNITS_DPCM: out->px = wv_resolve_term_to_px(value, u); break;
+	case WV_CSS_UNITS_DPCM: sum->px = wv_resolve_term_to_px(value, u); break;
 	}
 	return true;
 }
 
-static bool calc_product(calc_reader* r, calc_sum* out)
+static bool calc_product(calc_reader* r, calc_value* out)
 {
 	if (!calc_factor(r, out))
 	{
@@ -1075,7 +1243,7 @@ static bool calc_product(calc_reader* r, calc_sum* out)
 			return true;
 		}
 		bool divide = r->text[r->pos++] == '/';
-		calc_sum right;
+		calc_value right;
 		if (!calc_factor(r, &right))
 		{
 			return false;
@@ -1083,19 +1251,19 @@ static bool calc_product(calc_reader* r, calc_sum* out)
 		/* One side of a product is a plain number, and a divisor always is. */
 		if (divide)
 		{
-			if (right.dimension || right.number == 0)
+			if (right.sum.dimension || right.sum.number == 0)
 			{
 				return false;
 			}
-			calc_scale(out, 1.0f / right.number);
+			calc_value_scale(out, 1.0f / right.sum.number);
 		}
-		else if (!right.dimension)
+		else if (!right.sum.dimension)
 		{
-			calc_scale(out, right.number);
+			calc_value_scale(out, right.sum.number);
 		}
-		else if (!out->dimension)
+		else if (!out->sum.dimension)
 		{
-			calc_scale(&right, out->number);
+			calc_value_scale(&right, out->sum.number);
 			*out = right;
 		}
 		else
@@ -1105,7 +1273,7 @@ static bool calc_product(calc_reader* r, calc_sum* out)
 	}
 }
 
-static bool calc_sum_read(calc_reader* r, calc_sum* out)
+static bool calc_sum_read(calc_reader* r, calc_value* out)
 {
 	if (!calc_product(r, out))
 	{
@@ -1119,36 +1287,40 @@ static bool calc_sum_read(calc_reader* r, calc_sum* out)
 			return true;
 		}
 		float sign = r->text[r->pos++] == '-' ? -1.0f : 1.0f;
-		calc_sum right;
+		calc_value right;
 		if (!calc_product(r, &right))
 		{
 			return false;
 		}
-		calc_add(out, &right, sign);
+		calc_value_add(out, &right, sign);
 	}
+}
+
+/* A bare number in a length context is pixels. Each part is held finite and within WV_MAX_PX: the terms can overflow,
+   and an infinite or NaN part would poison every sum it reaches. */
+static wv_calc_bound calc_bound_of(const calc_sum* s)
+{
+	const wv_calc_bound b = {
+		.percent = wv_px_clamp_f(s->percent),
+		.fixed = wv_px_clamp_f(s->px + s->number + (s->em + s->rem) * 16.0f),
+		.em = wv_px_clamp_f(s->em),
+		.rem = wv_px_clamp_f(s->rem),
+		.vw = wv_px_clamp_f(s->vw),
+		.vh = wv_px_clamp_f(s->vh),
+	};
+	return b;
 }
 
 bool wv_length_parse_calc(wv_length* l, const char* str)
 {
+	memset(l, 0, sizeof *l);
 	l->calc = true;
 	l->predefined = true;
-	l->calc_percent = 0;
-	l->calc_fixed = 0;
-	l->calc_em = l->calc_rem = l->calc_vw = l->calc_vh = 0;
 
-	size_t open = wv_find_c(str, '(', 0);
-	if (open == WV_NPOS)
-	{
-		return false;
-	}
-	size_t close = wv_find_close_bracket(str, open, '(', ')');
-	if (close == WV_NPOS)
-	{
-		return false;
-	}
-	calc_reader r = {str + open + 1, close - open - 1, 0, 0};
-	calc_sum value = {0};
-	if (!calc_sum_read(&r, &value))
+	calc_reader r = {str, strlen(str), 0, 0};
+	const calc_sum zero = {0};
+	calc_value value = calc_value_of(&zero);
+	if (!calc_factor(&r, &value))
 	{
 		return false;
 	}
@@ -1157,14 +1329,23 @@ bool wv_length_parse_calc(wv_length* l, const char* str)
 	{
 		return false;
 	}
-	/* A bare number in a length context is pixels. Each part is held finite and within WV_MAX_PX: the terms can
-	   overflow, and an infinite or NaN part would poison every sum it reaches. */
-	l->calc_percent = wv_px_clamp_f(value.percent);
-	l->calc_fixed = wv_px_clamp_f(value.px + value.number + (value.em + value.rem) * 16.0f);
-	l->calc_em = wv_px_clamp_f(value.em);
-	l->calc_rem = wv_px_clamp_f(value.rem);
-	l->calc_vw = wv_px_clamp_f(value.vw);
-	l->calc_vh = wv_px_clamp_f(value.vh);
+	const wv_calc_bound sum = calc_bound_of(&value.sum);
+	l->calc_percent = sum.percent;
+	l->calc_fixed = sum.fixed;
+	l->calc_em = sum.em;
+	l->calc_rem = sum.rem;
+	l->calc_vw = sum.vw;
+	l->calc_vh = sum.vh;
+	l->calc_has_lo = value.has_lo;
+	l->calc_has_hi = value.has_hi;
+	if (value.has_lo)
+	{
+		l->calc_lo = calc_bound_of(&value.lo);
+	}
+	if (value.has_hi)
+	{
+		l->calc_hi = calc_bound_of(&value.hi);
+	}
 	return true;
 }
 
@@ -1543,8 +1724,41 @@ static const def_color* named_color(const char* str)
 	return NULL;
 }
 
+/* The first colour of light-dark(), as the engine draws pages in the light scheme; the text itself otherwise. */
+static const char* light_color(const char* str, char* buffer, size_t size)
+{
+	if (str == NULL || wv_nicmp(str, "light-dark(", 11) != 0)
+	{
+		return str;
+	}
+	const char* p = str + 11;
+	int depth = 0;
+	size_t n = 0;
+	while (*p && (depth > 0 || (*p != ',' && *p != ')')))
+	{
+		depth += *p == '(' ? 1 : *p == ')' ? -1 : 0;
+		if (n + 1 == size)
+		{
+			return wv_empty;
+		}
+		if (n || !isspace((unsigned char)*p))
+		{
+			buffer[n++] = *p;
+		}
+		p++;
+	}
+	while (n && isspace((unsigned char)buffer[n - 1]))
+	{
+		n--;
+	}
+	buffer[n] = 0;
+	return buffer;
+}
+
 wv_color wv_color_from_string(const char* str)
 {
+	char buffer[128];
+	str = light_color(str, buffer, sizeof buffer);
 	if (str == NULL)
 	{
 		return wv_rgba(0, 0, 0, 255);
@@ -1559,6 +1773,8 @@ wv_color wv_color_from_string(const char* str)
 
 bool wv_is_color(const char* str)
 {
+	char buffer[128];
+	str = light_color(str, buffer, sizeof buffer);
 	return can_parse(str) || (str != NULL && named_color(str) != NULL);
 }
 

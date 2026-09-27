@@ -359,7 +359,10 @@ bool pt_is_web_url(dd_string url);
 bool pt_is_file_url(dd_string url);
 /* The path a file URL names, decoded once, with its query and fragment left off; empty when url is not a file URL. */
 dd_string pt_file_url_path(dd_string url, dd_arena* out);
+/* A typed address that begins with a scheme: "localhost:8080" is a host and its port, so it does not. */
 bool pt_has_scheme(dd_string text);
+/* A URL that begins with a scheme, as a link's may: "tel:5551234" does. */
+bool pt_is_absolute_url(dd_string url);
 bool pt_is_switch(dd_string arg);
 bool pt_same_document(dd_string a, dd_string b);
 bool pt_is_plain_text(dd_string content_type);
@@ -452,6 +455,21 @@ typedef struct pt_data_result
    request, into out, which also lends the decoder its working memory. */
 pt_data_result pt_read_data_url(wv_resource_kind kind, dd_string url, dd_arena* out);
 void pt_release_image(wv_image* img);
+
+/* pt_svg.c: an SVG drawing's own size, from 1 to 2048 a side; whether its shapes can be drawn; and the drawing of
+   them, over a surface of straight-alpha BGRA8 it clears first. pt_svg_draw is false when nothing was drawn. Any
+   thread. */
+typedef enum pt_svg_kind
+{
+	PT_SVG_EMPTY,
+	PT_SVG_SHAPES,
+	PT_SVG_UNDRAWABLE, /* Only text or pictures, which are not drawn. */
+} pt_svg_kind;
+
+bool pt_svg_size(dd_string text, wv_size* size);
+pt_svg_kind pt_svg_kind_of(dd_string text);
+bool pt_svg_draw(dd_string text, const dd_allocator* alloc, uint8_t* pixels, size_t stride, int32_t width,
+                 int32_t height);
 
 pt_scratch_file* pt_scratch_file_create(const dd_allocator* alloc, dd_string prefix);
 void pt_scratch_file_retain(pt_scratch_file* f);

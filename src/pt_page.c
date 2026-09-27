@@ -5,6 +5,7 @@
 #include "libdesktop/draw/list.h"
 #include "libdesktop/platform/input.h"
 #include "libdesktop/text/compare.h"
+#include "libdesktop/text/utf.h"
 
 #include <math.h>
 #include <stdio.h>
@@ -728,7 +729,7 @@ void pt_page_set_zoom(pt_page_state* p, double zoom)
 
 void pt_page_find(pt_page_state* p, dd_string query)
 {
-	const size_t qlen = query.len < sizeof p->find_query - 1 ? query.len : sizeof p->find_query - 1;
+	const size_t qlen = query.len < sizeof p->find_query ? query.len : txt_utf8_floor(query, sizeof p->find_query - 1);
 	if (qlen != 0)
 	{
 		memcpy(p->find_query, query.p, qlen);
@@ -919,6 +920,36 @@ static bool is_block_tag(dd_string tag)
 	return false;
 }
 
+/* An element that only marks up part of a run of text, and never sets it apart. */
+static bool is_run_tag(dd_string tag)
+{
+	static const dd_string runs[] = {
+		DD_STR("b"),   DD_STR("strong"), DD_STR("i"),   DD_STR("em"),   DD_STR("u"),    DD_STR("s"),    DD_STR("small"),
+		DD_STR("big"), DD_STR("sub"),    DD_STR("sup"), DD_STR("code"), DD_STR("mark"), DD_STR("abbr"), DD_STR("cite"),
+		DD_STR("q"),   DD_STR("var"),    DD_STR("kbd"), DD_STR("samp"), DD_STR("wbr"),  DD_STR("font"), DD_STR("ins"),
+		DD_STR("del"), DD_STR("time"),   DD_STR("tt"),  DD_STR("rb"),   DD_STR("ruby"),
+	};
+	for (size_t i = 0; i < sizeof runs / sizeof runs[0]; ++i)
+	{
+		if (dd_string_eq(tag, runs[i]))
+		{
+			return true;
+		}
+	}
+	return false;
+}
+
+/* Text whose first character belongs to what is before it, as the comma after a link does. */
+static bool starts_closing(dd_string s)
+{
+	return s.len != 0 && memchr(",.;:!?)]}'", s.p[0], 10) != NULL;
+}
+
+static bool ends_opening(const pt_text_buf* tb)
+{
+	return tb->len != 0 && memchr("([{", tb->p[tb->len - 1], 3) != NULL;
+}
+
 static int32_t heading_level(dd_string tag)
 {
 	if (tag.len == 2 && tag.p[0] == 'h' && tag.p[1] >= '1' && tag.p[1] <= '6')
@@ -959,6 +990,8 @@ pt_visible_text pt_collect_visible_text(const wv_element* root, dd_arena* out)
 	}
 	size_t sp = 0;
 	stack[sp++] = (pt_walk_frame){root, 0, false};
+	/* An element that may lie apart from the text before, as a cell or a menu's link does, began or ended. */
+	bool apart = false;
 
 	while (sp > 0)
 	{
@@ -982,8 +1015,12 @@ pt_visible_text pt_collect_visible_text(const wv_element* root, dd_arena* out)
 				const dd_string w = wv_element_text(el);
 				if (w.len != 0)
 				{
-					tb_space(&tb, out);
+					if (apart && !starts_closing(w) && !ends_opening(&tb))
+					{
+						tb_space(&tb, out);
+					}
 					tb_add(&tb, out, w);
+					apart = false;
 				}
 				sp--;
 				continue;
@@ -996,6 +1033,7 @@ pt_visible_text pt_collect_visible_text(const wv_element* root, dd_arena* out)
 				continue;
 			}
 			top->block = is_block_tag(tag);
+			apart = apart || !is_run_tag(tag);
 			if (top->block)
 			{
 				tb_line_break(&tb, out);
@@ -1063,6 +1101,7 @@ pt_visible_text pt_collect_visible_text(const wv_element* root, dd_arena* out)
 			{
 				tb_line_break(&tb, out);
 			}
+			apart = apart || !is_run_tag(wv_element_tag(el));
 			sp--;
 		}
 	}

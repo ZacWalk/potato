@@ -86,7 +86,9 @@ add_library(webvis STATIC
 	src/wv_computed.c
 	src/wv_core.c
 	src/wv_document.c
+	src/wv_draw.c
 	src/wv_element.c
+	src/wv_field.c
 	src/wv_flex.c
 	src/wv_grid.c
 	src/wv_inline.c
@@ -126,6 +128,7 @@ if(POTATO_BUILD_APP)
 		src/pt_capture.c
 		src/pt_host.c
 		src/pt_page.c
+		src/pt_svg.c
 		src/pt_url.c
 		src/pt_views.c
 		${pt_text_source}
@@ -210,6 +213,10 @@ if(BUILD_TESTING)
 			COMMAND webvis_tests --data "${PROJECT_SOURCE_DIR}/test-files" "${suite}.*")
 		set_tests_properties(webvis-${suite} PROPERTIES LABELS "potato;webvis;headless" TIMEOUT 120)
 	endforeach()
+	if(DD_SANITIZE)
+		# Laying out every recorded page takes about two minutes under AddressSanitizer.
+		set_tests_properties(webvis-layout PROPERTIES TIMEOUT 600)
+	endif()
 	if(DD_SANITIZE AND POTATO_BUILD_APP AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
 		set_tests_properties(webvis-layout PROPERTIES
 			ENVIRONMENT "LSAN_OPTIONS=suppressions=${PROJECT_SOURCE_DIR}/tests/fontconfig_lsan.supp")

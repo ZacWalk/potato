@@ -72,12 +72,21 @@ void wv_list_draw_marker(wv_display_list* l, const wv_list_marker* marker)
 void wv_list_set_clip(wv_display_list* l, wv_pos pos, bool valid_x, bool valid_y)
 {
 	push_item(l, pos, WV_ITEM_CLIP, valid_x, valid_y, 0);
+	l->clip_depth++;
+}
+
+void wv_list_set_clip_base(wv_display_list* l, int depth)
+{
+	const wv_pos none = {0, 0, 0, 0};
+	push_item(l, none, WV_ITEM_CLIP_BASE, false, false, (uint32_t)depth);
+	l->clip_depth++;
 }
 
 void wv_list_del_clip(wv_display_list* l)
 {
 	const wv_pos none = {0, 0, 0, 0};
 	push_item(l, none, WV_ITEM_UNCLIP, false, false, 0);
+	l->clip_depth--;
 }
 
 void wv_list_clear(wv_display_list* l)
@@ -88,6 +97,8 @@ void wv_list_clear(wv_display_list* l)
 	l->borders.len = 0;
 	l->markers.len = 0;
 	l->fixed = 0;
+	l->clip_depth = 0;
+	l->absolute_clips = 0;
 }
 
 void wv_list_replay(const wv_display_list* l, wv_renderer* r, int x, int y, const wv_pos* clip)
@@ -100,9 +111,16 @@ void wv_list_replay(const wv_display_list* l, wv_renderer* r, int x, int y, cons
 		const int dy = item->fixed ? 0 : y;
 		const wv_pos pos = moved(item->pos, dx, dy);
 
-		if (item->type == WV_ITEM_CLIP)
+		if (item->type == WV_ITEM_CLIP || item->type == WV_ITEM_CLIP_BASE)
 		{
-			wv_renderer_set_clip(r, pos, item->valid_x, item->valid_y);
+			if (item->type == WV_ITEM_CLIP)
+			{
+				wv_renderer_set_clip(r, pos, item->valid_x, item->valid_y);
+			}
+			else
+			{
+				wv_renderer_set_clip_base(r, item->index);
+			}
 			if (r->arena->failed)
 			{
 				return;
@@ -133,6 +151,7 @@ void wv_list_replay(const wv_display_list* l, wv_renderer* r, int x, int y, cons
 			bg.clip_box = moved(bg.clip_box, dx, dy);
 			bg.origin_box = moved(bg.origin_box, dx, dy);
 			bg.border_box = moved(bg.border_box, dx, dy);
+			bg.gradient_box = moved(bg.gradient_box, dx, dy);
 			bg.position_x += dx;
 			bg.position_y += dy;
 			wv_renderer_draw_background(r, &bg);
@@ -152,6 +171,7 @@ void wv_list_replay(const wv_display_list* l, wv_renderer* r, int x, int y, cons
 		}
 		break;
 		case WV_ITEM_CLIP:
+		case WV_ITEM_CLIP_BASE:
 		case WV_ITEM_UNCLIP: break;
 		}
 	}
@@ -177,15 +197,20 @@ static bool image_stand_in(const wv_image* img)
 	return img && h && h->image_stand_in && h->image_stand_in(h->ctx, img);
 }
 
+/* Whether a box clips what is in it. The root's overflow, or the body's when the root has none, is the window's. */
 static bool overflow_clips(const wv_box* b)
 {
-	return b->css->overflow > WV_OVERFLOW_VISIBLE;
+	if (b->css->overflow <= WV_OVERFLOW_VISIBLE || !b->parent || b->css->display == WV_DISPLAY_TABLE)
+	{
+		return false;
+	}
+	return !wv_box_is_body(b) || b->parent->css->overflow > WV_OVERFLOW_VISIBLE;
 }
 
 const wv_background* wv_box_get_background(const wv_box* b, bool own_only)
 {
 	const wv_background* bg = &b->css->bg;
-	const bool empty = (!bg->image || !bg->image[0]) && !bg->color.alpha;
+	const bool empty = (!bg->image || !bg->image[0]) && !bg->gradient && !bg->color.alpha;
 	if (own_only)
 	{
 		/* Its own background, unless that is empty. */
@@ -216,6 +241,75 @@ const wv_background* wv_box_get_background(const wv_box* b, bool own_only)
 	return bg;
 }
 
+/* A layer's first tile, by background-size and background-position: an image of the natural size given, or nothing.
+   A side left auto keeps the image's proportions, where it has any. */
+static wv_pos first_tile(const wv_background* bg, wv_size natural, bool proportioned, wv_pos origin)
+{
+	if (!natural.width || !natural.height)
+	{
+		const wv_pos nothing = {origin.x, origin.y, 0, 0};
+		return nothing;
+	}
+	wv_size img_new_sz = natural;
+	const double img_ar_width = (double)natural.width / (double)natural.height;
+	const double img_ar_height = (double)natural.height / (double)natural.width;
+
+	if (wv_length_is_predefined(&bg->position.width))
+	{
+		switch ((wv_background_size)wv_length_predef(&bg->position.width))
+		{
+		case WV_BACKGROUND_SIZE_CONTAIN:
+			if (wv_px_d((double)origin.width * img_ar_height) <= origin.height)
+			{
+				img_new_sz.width = origin.width;
+				img_new_sz.height = wv_px_d((double)origin.width * img_ar_height);
+			}
+			else
+			{
+				img_new_sz.height = origin.height;
+				img_new_sz.width = wv_px_d((double)origin.height * img_ar_width);
+			}
+			break;
+		case WV_BACKGROUND_SIZE_COVER:
+			if (wv_px_d((double)origin.width * img_ar_height) >= origin.height)
+			{
+				img_new_sz.width = origin.width;
+				img_new_sz.height = wv_px_d((double)origin.width * img_ar_height);
+			}
+			else
+			{
+				img_new_sz.height = origin.height;
+				img_new_sz.width = wv_px_d((double)origin.height * img_ar_width);
+			}
+			break;
+		case WV_BACKGROUND_SIZE_AUTO:
+			if (!wv_length_is_predefined(&bg->position.height))
+			{
+				img_new_sz.height = wv_length_size(&bg->position.height, origin.height);
+				img_new_sz.width = proportioned ? wv_px_d((double)img_new_sz.height * img_ar_width) : natural.width;
+			}
+			break;
+		}
+	}
+	else
+	{
+		img_new_sz.width = wv_length_size(&bg->position.width, origin.width);
+		if (wv_length_is_predefined(&bg->position.height))
+		{
+			img_new_sz.height = proportioned ? wv_px_d((double)img_new_sz.width * img_ar_height) : natural.height;
+		}
+		else
+		{
+			img_new_sz.height = wv_length_size(&bg->position.height, origin.height);
+		}
+	}
+
+	const wv_pos tile = {origin.x + wv_length_calc_percent(&bg->position.x, origin.width - img_new_sz.width),
+	                     origin.y + wv_length_calc_percent(&bg->position.y, origin.height - img_new_sz.height),
+	                     img_new_sz.width, img_new_sz.height};
+	return tile;
+}
+
 static void init_background_paint(const wv_box* b, wv_pos pos, wv_background_paint* bg_paint, const wv_background* bg)
 {
 	if (!bg)
@@ -223,6 +317,13 @@ static void init_background_paint(const wv_box* b, wv_pos pos, wv_background_pai
 		return;
 	}
 
+	bg_paint->color = bg->color;
+	/* A masked background is its mask in its colour, and nothing until the mask is there. */
+	if (b->css->mask && bg == &b->css->bg)
+	{
+		bg_paint->masked = true;
+		bg = b->css->mask;
+	}
 	bg_paint->attachment = bg->attachment;
 	/* A stand-in for a picture the host cannot draw is no background. */
 	const wv_image* image = wv_doc_find_image(b->doc, bg->image, bg->baseurl);
@@ -231,7 +332,6 @@ static void init_background_paint(const wv_box* b, wv_pos pos, wv_background_pai
 		bg_paint->image = image;
 	}
 	bg_paint->repeat = bg->repeat;
-	bg_paint->color = bg->color;
 
 	const wv_pos content_box = pos;
 	wv_pos padding_box = pos;
@@ -244,82 +344,32 @@ static void init_background_paint(const wv_box* b, wv_pos pos, wv_background_pai
 	case WV_BACKGROUND_BOX_PADDING: bg_paint->clip_box = padding_box; break;
 	case WV_BACKGROUND_BOX_CONTENT: bg_paint->clip_box = content_box; break;
 	case WV_BACKGROUND_BOX_BORDER: bg_paint->clip_box = border_box; break;
+	case WV_BACKGROUND_BOX_TEXT: break;
 	}
 
 	switch (bg->origin)
 	{
 	case WV_BACKGROUND_BOX_BORDER: bg_paint->origin_box = border_box; break;
 	case WV_BACKGROUND_BOX_CONTENT: bg_paint->origin_box = content_box; break;
-	case WV_BACKGROUND_BOX_PADDING: bg_paint->origin_box = padding_box; break;
+	case WV_BACKGROUND_BOX_PADDING:
+	case WV_BACKGROUND_BOX_TEXT: bg_paint->origin_box = padding_box; break;
 	}
 
 	if (bg_paint->image)
 	{
-		bg_paint->image_size = wv_image_size(bg_paint->image);
-
-		if (bg_paint->image_size.width && bg_paint->image_size.height)
-		{
-			wv_size img_new_sz = bg_paint->image_size;
-			const double img_ar_width = (double)bg_paint->image_size.width / (double)bg_paint->image_size.height;
-			const double img_ar_height = (double)bg_paint->image_size.height / (double)bg_paint->image_size.width;
-			const wv_pos origin = bg_paint->origin_box;
-
-			if (wv_length_is_predefined(&bg->position.width))
-			{
-				switch ((wv_background_size)wv_length_predef(&bg->position.width))
-				{
-				case WV_BACKGROUND_SIZE_CONTAIN:
-					if (wv_px_d((double)origin.width * img_ar_height) <= origin.height)
-					{
-						img_new_sz.width = origin.width;
-						img_new_sz.height = wv_px_d((double)origin.width * img_ar_height);
-					}
-					else
-					{
-						img_new_sz.height = origin.height;
-						img_new_sz.width = wv_px_d((double)origin.height * img_ar_width);
-					}
-					break;
-				case WV_BACKGROUND_SIZE_COVER:
-					if (wv_px_d((double)origin.width * img_ar_height) >= origin.height)
-					{
-						img_new_sz.width = origin.width;
-						img_new_sz.height = wv_px_d((double)origin.width * img_ar_height);
-					}
-					else
-					{
-						img_new_sz.height = origin.height;
-						img_new_sz.width = wv_px_d((double)origin.height * img_ar_width);
-					}
-					break;
-				case WV_BACKGROUND_SIZE_AUTO:
-					if (!wv_length_is_predefined(&bg->position.height))
-					{
-						img_new_sz.height = wv_length_size(&bg->position.height, origin.height);
-						img_new_sz.width = wv_px_d((double)img_new_sz.height * img_ar_width);
-					}
-					break;
-				}
-			}
-			else
-			{
-				img_new_sz.width = wv_length_size(&bg->position.width, origin.width);
-				if (wv_length_is_predefined(&bg->position.height))
-				{
-					img_new_sz.height = wv_px_d((double)img_new_sz.width * img_ar_height);
-				}
-				else
-				{
-					img_new_sz.height = wv_length_size(&bg->position.height, origin.height);
-				}
-			}
-
-			bg_paint->image_size = img_new_sz;
-			bg_paint->position_x = origin.x +
-			                       wv_length_calc_percent(&bg->position.x, origin.width - bg_paint->image_size.width);
-			bg_paint->position_y = origin.y +
-			                       wv_length_calc_percent(&bg->position.y, origin.height - bg_paint->image_size.height);
-		}
+		const wv_pos tile = first_tile(bg, wv_image_size(bg_paint->image), true, bg_paint->origin_box);
+		bg_paint->image_size.width = tile.width;
+		bg_paint->image_size.height = tile.height;
+		bg_paint->position_x = tile.x;
+		bg_paint->position_y = tile.y;
+	}
+	bg_paint->gradient = bg->gradient;
+	if (bg->gradient)
+	{
+		/* Placed as the picture is where it is the only layer; beside one, over the whole box. */
+		const wv_pos origin = bg_paint->origin_box;
+		const wv_size whole = {origin.width, origin.height};
+		bg_paint->gradient_box = wv_empty_s(bg->image) ? first_tile(bg, whole, false, origin) : origin;
 	}
 	bg_paint->border_radius = b->css->borders.radius;
 	bg_paint->border_box = border_box;
@@ -459,6 +509,61 @@ static void draw_list_marker(wv_box* b, wv_display_list* list, wv_pos pos)
 	wv_list_draw_marker(list, &lm);
 }
 
+/* The size of a picture in a box, by its object-fit. */
+static wv_size fitted_size(const wv_box* b, wv_size natural, wv_pos box)
+{
+	wv_size size = {box.width, box.height};
+	const wv_object_fit fit = b->css->object_fit;
+	if (fit == WV_OBJECT_FIT_FILL || natural.width <= 0 || natural.height <= 0)
+	{
+		return size;
+	}
+	const double across = (double)box.width / natural.width;
+	const double down = (double)box.height / natural.height;
+	double scale = 1.0;
+	switch (fit)
+	{
+	case WV_OBJECT_FIT_CONTAIN: scale = across < down ? across : down; break;
+	case WV_OBJECT_FIT_COVER: scale = across > down ? across : down; break;
+	case WV_OBJECT_FIT_SCALE_DOWN:
+		scale = across < down ? across : down;
+		scale = scale < 1.0 ? scale : 1.0;
+		break;
+	case WV_OBJECT_FIT_FILL:
+	case WV_OBJECT_FIT_NONE: break;
+	}
+	size.width = wv_px_d((double)natural.width * scale);
+	size.height = wv_px_d((double)natural.height * scale);
+	return size;
+}
+
+static void draw_picture(wv_box* b, wv_display_list* list, wv_pos pos)
+{
+	wv_background_paint bg;
+	memset(&bg, 0, sizeof bg);
+	const bool drawing = b->type == WV_EL_SVG;
+	if (drawing && !b->element)
+	{
+		return;
+	}
+	bg.image = wv_doc_find_image(b->doc, drawing ? wv_el_svg_url(b->element) : wv_box_image_src(b), NULL);
+	if (!bg.image || (drawing && image_stand_in(bg.image)))
+	{
+		return;
+	}
+	bg.clip_box = pos;
+	bg.origin_box = pos;
+	bg.border_box = pos;
+	wv_pos_add_margins(&bg.border_box, b->padding);
+	wv_pos_add_margins(&bg.border_box, b->borders);
+	bg.repeat = WV_BACKGROUND_REPEAT_NO_REPEAT;
+	bg.image_size = fitted_size(b, wv_image_size(bg.image), pos);
+	bg.border_radius = b->css->borders.radius;
+	bg.position_x = pos.x + (pos.width - bg.image_size.width) / 2;
+	bg.position_y = pos.y + (pos.height - bg.image_size.height) / 2;
+	wv_list_draw_background(list, &bg);
+}
+
 void wv_box_draw(wv_box* b, wv_display_list* list, int x, int y, const wv_pos* clip)
 {
 	wv_pos pos = b->pos;
@@ -479,33 +584,34 @@ void wv_box_draw(wv_box* b, wv_display_list* list, int x, int y, const wv_pos* c
 			wv_list_draw_text(list, text, len, font, b->css->inherited.color, pos);
 		}
 	}
-	else if (b->type == WV_EL_IMAGE)
+	else if (b->type == WV_EL_FIELD && b->css->see_through)
+	{
+		/* The tick box behind a label a page styles as a button or a menu. */
+	}
+	else if (wv_box_is_replaced(b))
 	{
 		draw_background(b, list, x, y, clip);
 
 		if (wv_pos_touches(pos, clip))
 		{
-			wv_background_paint bg;
-			memset(&bg, 0, sizeof bg);
-			bg.image = wv_doc_find_image(b->doc, wv_box_image_src(b), NULL);
-			bg.clip_box = pos;
-			bg.origin_box = pos;
-			bg.border_box = pos;
-			wv_pos_add_margins(&bg.border_box, b->padding);
-			wv_pos_add_margins(&bg.border_box, b->borders);
-			bg.repeat = WV_BACKGROUND_REPEAT_NO_REPEAT;
-			bg.image_size.width = pos.width;
-			bg.image_size.height = pos.height;
-			bg.border_radius = b->css->borders.radius;
-			bg.position_x = pos.x;
-			bg.position_y = pos.y;
-			wv_list_draw_background(list, &bg);
+			if (b->type == WV_EL_FIELD)
+			{
+				wv_field_draw(b, list, pos);
+			}
+			else
+			{
+				draw_picture(b, list, pos);
+			}
 		}
 	}
 	else
 	{
 		draw_background(b, list, x, y, clip);
 
+		if (b->element && !b->children.len && wv_eq(wv_box_tag(b), "textarea"))
+		{
+			wv_field_draw(b, list, pos);
+		}
 		if (b->marker)
 		{
 			if (overflow_clips(b))
@@ -586,7 +692,17 @@ static void draw_children(wv_box* b, wv_display_list* list, int x, int y, const 
 		case WV_DRAW_POSITIONED:
 			if (wv_box_is_positioned(el) && wv_box_zindex(el) == zindex)
 			{
-				if (wv_box_position(el, NULL) == WV_ELEMENT_POSITION_FIXED)
+				/* A box is clipped by its containing block and what holds that, not by all it is written in. */
+				const wv_element_position position = wv_box_position(el, NULL);
+				const int clips = position == WV_ELEMENT_POSITION_FIXED      ? 0
+				                  : position == WV_ELEMENT_POSITION_ABSOLUTE ? list->absolute_clips
+				                                                             : list->clip_depth;
+				const bool escapes = clips < list->clip_depth;
+				if (escapes)
+				{
+					wv_list_set_clip_base(list, clips);
+				}
+				if (position == WV_ELEMENT_POSITION_FIXED)
 				{
 					list->fixed++;
 					wv_box_draw(el, list, browser_wnd.x, browser_wnd.y, clip);
@@ -597,6 +713,10 @@ static void draw_children(wv_box* b, wv_display_list* list, int x, int y, const 
 				{
 					wv_box_draw(el, list, pos.x, pos.y, clip);
 					wv_box_draw_stacking_context(el, list, pos.x, pos.y, clip, true);
+				}
+				if (escapes)
+				{
+					wv_list_del_clip(list);
 				}
 				descend = false;
 			}
@@ -698,6 +818,11 @@ void wv_box_draw_stacking_context(wv_box* b, wv_display_list* list, int x, int y
 	const dd_arena_mark mark = dd_arena_save(scratch);
 	int count = 0;
 	const int* z = with_positioned ? positioned_zindexes(b, scratch, &count) : NULL;
+	const int absolute_clips = list->absolute_clips;
+	if (with_positioned)
+	{
+		list->absolute_clips = list->clip_depth + (overflow_clips(b) ? 1 : 0);
+	}
 
 	for (int i = 0; i < count; i++)
 	{
@@ -725,6 +850,7 @@ void wv_box_draw_stacking_context(wv_box* b, wv_display_list* list, int x, int y
 			draw_children(b, list, x, y, clip, WV_DRAW_POSITIONED, z[i]);
 		}
 	}
+	list->absolute_clips = absolute_clips;
 	dd_arena_restore(scratch, mark);
 }
 
@@ -754,13 +880,35 @@ bool wv_box_is_point_inside(const wv_box* b, int x, int y)
 	return inside;
 }
 
-static wv_box* get_child_by_point(wv_box* b, int x, int y, int client_x, int client_y, wv_draw_flag flag, int zindex)
+/* Which boxes can be hit at a point: outside a box that clips, only those positioned against what holds it. */
+typedef enum reach
+{
+	REACH_ALL,
+	REACH_ABSOLUTE, /* And fixed. */
+	REACH_FIXED,
+} reach;
+
+static wv_box* element_by_point(wv_box* b, int x, int y, int client_x, int client_y, reach within);
+
+static wv_box* get_child_by_point(wv_box* b, int x, int y, int client_x, int client_y, wv_draw_flag flag, int zindex,
+                                  reach within)
 {
 	wv_box* ret = NULL;
 
 	if (overflow_clips(b) && !wv_pos_holds(b->pos, x, y))
 	{
-		return ret;
+		if (flag != WV_DRAW_POSITIONED)
+		{
+			return ret;
+		}
+		if (wv_box_is_positioned(b))
+		{
+			within = REACH_FIXED;
+		}
+		else if (within == REACH_ALL)
+		{
+			within = REACH_ABSOLUTE;
+		}
 	}
 
 	const int px = x - b->pos.x;
@@ -779,9 +927,10 @@ static wv_box* get_child_by_point(wv_box* b, int x, int y, int client_x, int cli
 		case WV_DRAW_POSITIONED:
 			if (wv_box_is_positioned(child) && wv_box_zindex(child) == zindex)
 			{
-				if (wv_box_position(child, NULL) == WV_ELEMENT_POSITION_FIXED)
+				const wv_element_position position = wv_box_position(child, NULL);
+				if (position == WV_ELEMENT_POSITION_FIXED)
 				{
-					ret = wv_box_get_element_by_point(child, client_x, client_y, client_x, client_y);
+					ret = element_by_point(child, client_x, client_y, client_x, client_y, REACH_ALL);
 					if (!ret && wv_box_is_point_inside(child, client_x, client_y))
 					{
 						ret = child;
@@ -789,8 +938,10 @@ static wv_box* get_child_by_point(wv_box* b, int x, int y, int client_x, int cli
 				}
 				else
 				{
-					ret = wv_box_get_element_by_point(child, px, py, client_x, client_y);
-					if (!ret && wv_box_is_point_inside(child, px, py))
+					const bool open = within == REACH_ALL ||
+					                  (within == REACH_ABSOLUTE && position == WV_ELEMENT_POSITION_ABSOLUTE);
+					ret = element_by_point(child, px, py, client_x, client_y, open ? REACH_ALL : REACH_FIXED);
+					if (!ret && open && wv_box_is_point_inside(child, px, py))
 					{
 						ret = child;
 					}
@@ -839,7 +990,7 @@ static wv_box* get_child_by_point(wv_box* b, int x, int y, int client_x, int cli
 		}
 		if (flag == WV_DRAW_POSITIONED)
 		{
-			wv_box* found = get_child_by_point(child, px, py, client_x, client_y, flag, zindex);
+			wv_box* found = get_child_by_point(child, px, py, client_x, client_y, flag, zindex, within);
 			if (found)
 			{
 				ret = found;
@@ -847,7 +998,7 @@ static wv_box* get_child_by_point(wv_box* b, int x, int y, int client_x, int cli
 		}
 		else if (wv_box_float(child) == WV_FLOAT_NONE && wv_box_display(child) != WV_DISPLAY_INLINE_BLOCK)
 		{
-			wv_box* found = get_child_by_point(child, px, py, client_x, client_y, flag, zindex);
+			wv_box* found = get_child_by_point(child, px, py, client_x, client_y, flag, zindex, within);
 			if (found)
 			{
 				ret = found;
@@ -857,7 +1008,7 @@ static wv_box* get_child_by_point(wv_box* b, int x, int y, int client_x, int cli
 	return ret;
 }
 
-wv_box* wv_box_get_element_by_point(wv_box* b, int x, int y, int client_x, int client_y)
+static wv_box* element_by_point(wv_box* b, int x, int y, int client_x, int client_y, reach within)
 {
 	if (!wv_box_is_visible(b))
 	{
@@ -874,37 +1025,38 @@ wv_box* wv_box_get_element_by_point(wv_box* b, int x, int y, int client_x, int c
 	{
 		if (z[i] > 0)
 		{
-			ret = get_child_by_point(b, x, y, client_x, client_y, WV_DRAW_POSITIONED, z[i]);
+			ret = get_child_by_point(b, x, y, client_x, client_y, WV_DRAW_POSITIONED, z[i], within);
 		}
 	}
 	for (int i = 0; i < count && !ret; i++)
 	{
 		if (z[i] == 0)
 		{
-			ret = get_child_by_point(b, x, y, client_x, client_y, WV_DRAW_POSITIONED, z[i]);
+			ret = get_child_by_point(b, x, y, client_x, client_y, WV_DRAW_POSITIONED, z[i], within);
 		}
 	}
-	if (!ret)
+	const bool open = within == REACH_ALL;
+	if (!ret && open)
 	{
-		ret = get_child_by_point(b, x, y, client_x, client_y, WV_DRAW_INLINES, 0);
+		ret = get_child_by_point(b, x, y, client_x, client_y, WV_DRAW_INLINES, 0, within);
 	}
-	if (!ret)
+	if (!ret && open)
 	{
-		ret = get_child_by_point(b, x, y, client_x, client_y, WV_DRAW_FLOATS, 0);
+		ret = get_child_by_point(b, x, y, client_x, client_y, WV_DRAW_FLOATS, 0, within);
 	}
-	if (!ret)
+	if (!ret && open)
 	{
-		ret = get_child_by_point(b, x, y, client_x, client_y, WV_DRAW_BLOCK, 0);
+		ret = get_child_by_point(b, x, y, client_x, client_y, WV_DRAW_BLOCK, 0, within);
 	}
 	for (int i = 0; i < count && !ret; i++)
 	{
 		if (z[i] < 0)
 		{
-			ret = get_child_by_point(b, x, y, client_x, client_y, WV_DRAW_POSITIONED, z[i]);
+			ret = get_child_by_point(b, x, y, client_x, client_y, WV_DRAW_POSITIONED, z[i], within);
 		}
 	}
 	dd_arena_restore(scratch, mark);
-	if (ret)
+	if (ret || !open)
 	{
 		return ret;
 	}
@@ -914,4 +1066,9 @@ wv_box* wv_box_get_element_by_point(wv_box* b, int x, int y, int client_x, int c
 		return wv_box_is_point_inside(b, client_x, client_y) ? b : NULL;
 	}
 	return wv_box_is_point_inside(b, x, y) ? b : NULL;
+}
+
+wv_box* wv_box_get_element_by_point(wv_box* b, int x, int y, int client_x, int client_y)
+{
+	return element_by_point(b, x, y, client_x, client_y, REACH_ALL);
 }

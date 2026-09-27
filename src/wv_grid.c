@@ -5,6 +5,8 @@
 
 #include "wv_internal.h"
 
+#include <stdlib.h>
+
 typedef enum breadth_kind
 {
 	BREADTH_AUTO,
@@ -53,6 +55,18 @@ static bool track_is_intrinsic(const grid_track* t)
 	return breadth_is_intrinsic(t->size.min.kind) || breadth_is_intrinsic(t->size.max.kind);
 }
 
+/* The most tracks a track list, a span or a line number counts to. CSS leaves the limit to the engine; occupancy
+   takes a cell for each row and column. */
+enum
+{
+	GRID_MAX_TRACKS = 1000
+};
+
+static int clamp_track(int n)
+{
+	return n > GRID_MAX_TRACKS ? GRID_MAX_TRACKS : n < -GRID_MAX_TRACKS ? -GRID_MAX_TRACKS : n;
+}
+
 /* A row and column span in grid coordinates, zero-based with exclusive ends. */
 typedef struct grid_rect
 {
@@ -65,6 +79,7 @@ typedef struct grid_rect
 typedef struct grid_item
 {
 	wv_box* el;
+	int index;
 	grid_rect area;
 	int min_content;
 	int max_content;
@@ -113,7 +128,7 @@ static grid_line parse_line(dd_arena* a, const char* text)
 	if (tokens.len && wv_ieq(tokens.p[0], "span"))
 	{
 		result.type = GRID_LINE_SPAN;
-		result.number = tokens.len > 1 ? wv_max(1, wv_stoi(tokens.p[1], 1)) : 1;
+		result.number = tokens.len > 1 ? clamp_track(wv_max(1, wv_stoi(tokens.p[1], 1))) : 1;
 		return result;
 	}
 
@@ -126,7 +141,9 @@ static grid_line parse_line(dd_arena* a, const char* text)
 			return result;
 		}
 		result.type = GRID_LINE_NUMBER;
-		result.number = (int)number;
+		result.number = number > GRID_MAX_TRACKS    ? GRID_MAX_TRACKS
+		                : number < -GRID_MAX_TRACKS ? -GRID_MAX_TRACKS
+		                                            : (int)number;
 		return result;
 	}
 
@@ -221,9 +238,58 @@ static track_size parse_track_size(dd_arena* a, const char* token)
 	return result;
 }
 
-/* A track list appended to out, its line names dropped and repeat() with a count expanded. A push the arena refuses
-   leaves a->failed set, which layout_grid_items reports. */
-static void parse_track_list(dd_arena* a, const char* text, track_sizes* out)
+static void push_track(dd_arena* a, track_sizes* out, track_size size)
+{
+	if (out->len < GRID_MAX_TRACKS)
+	{
+		(void)WV_PUSH(a, out, size);
+	}
+}
+
+/* What repeat(auto-fill, ...) and repeat(auto-fit, ...) count against: the grid's content width and its gap. */
+typedef struct track_room
+{
+	const wv_box* b;
+	int width;
+	int gap;
+	/* Set when the list had an auto-fit, whose tracks go when nothing is in them. */
+	bool fits;
+} track_room;
+
+static bool resolve_breadth(const wv_box* b, const track_breadth* breadth, int base, int* out);
+
+/* The width of the tracks that can be told before their items are: their maximum, or else their minimum. */
+static int known_width(const track_room* room, const track_sizes* sizes)
+{
+	int total = 0;
+	for (uint32_t i = 0; i < sizes->len; i++)
+	{
+		int width = 0;
+		if (resolve_breadth(room->b, &sizes->p[i].max, room->width, &width) ||
+		    resolve_breadth(room->b, &sizes->p[i].min, room->width, &width))
+		{
+			total = wv_px_add(total, width);
+		}
+	}
+	return total;
+}
+
+/* How many times `repeated` goes in the room `before` leaves, at least once. */
+static int fitting_count(const track_room* room, const track_sizes* before, const track_sizes* repeated)
+{
+	if (!room || room->width <= 0 || !repeated->len)
+	{
+		return 1;
+	}
+	const int each = wv_px_add(known_width(room, repeated), wv_px_gaps(room->gap, (int)repeated->len));
+	const int taken = wv_px_add(known_width(room, before), wv_px_gaps(room->gap, (int)before->len));
+	return wv_max(1, (room->width + room->gap - taken) / wv_max(1, each));
+}
+
+/* A track list appended to out, its line names dropped and repeat() expanded. CSS does not let repeat() nest: one
+   inside another is dropped, as room then is, which is null too where nothing is known of the axis. A push the arena
+   refuses leaves a->failed set, which layout_grid_items reports. */
+static void parse_track_list(dd_arena* a, const char* text, track_sizes* out, track_room* room, bool repeating)
 {
 	/* The line names, [...], removed from a copy. */
 	const size_t text_len = strlen(text);
@@ -265,6 +331,10 @@ static void parse_track_list(dd_arena* a, const char* text, track_sizes* out)
 		}
 		if (wv_starts_cs(token, "repeat("))
 		{
+			if (repeating)
+			{
+				continue;
+			}
 			const size_t close = wv_find_last_of(token, ')');
 			const char* inner = wv_substr(a, token, 7, close == WV_NPOS ? WV_NPOS : close - 7);
 			const size_t comma = wv_find_c(inner, ',', 0);
@@ -272,22 +342,27 @@ static void parse_track_list(dd_arena* a, const char* text, track_sizes* out)
 			{
 				continue;
 			}
-			/* auto-fill and auto-fit repeat as often as fits; once is the nearest without measuring. */
-			int count = wv_stoi(wv_substr(a, inner, 0, comma), 1);
-			count = count < 1 ? 1 : count > 1000 ? 1000 : count;
+			const char* times = wv_trim_lower(a, wv_substr(a, inner, 0, comma));
 			track_sizes repeated = {0};
-			parse_track_list(a, inner + comma + 1, &repeated);
+			parse_track_list(a, inner + comma + 1, &repeated, NULL, true);
+			const bool fit = wv_eq(times, "auto-fit");
+			if (fit && room)
+			{
+				room->fits = true;
+			}
+			const int count = clamp_track(fit || wv_eq(times, "auto-fill") ? fitting_count(room, out, &repeated)
+			                                                               : wv_max(1, wv_stoi(times, 1)));
 			for (int i = 0; i < count; ++i)
 			{
 				for (uint32_t r = 0; r < repeated.len; r++)
 				{
-					(void)WV_PUSH(a, out, repeated.p[r]);
+					push_track(a, out, repeated.p[r]);
 				}
 			}
 		}
 		else
 		{
-			(void)WV_PUSH(a, out, parse_track_size(a, token));
+			push_track(a, out, parse_track_size(a, token));
 		}
 	}
 }
@@ -445,7 +520,7 @@ static bool resolve_axis(const grid_line* start, const grid_line* end, int expli
 	return true;
 }
 
-/* Cells already taken, growing by rows as items are placed. */
+/* Cells already taken, growing as items are placed. stride: the columns a row has room for. */
 typedef struct occupancy
 {
 	dd_arena* arena;
@@ -453,23 +528,22 @@ typedef struct occupancy
 	int rows;
 	int cap_rows;
 	int columns;
+	int stride;
 } occupancy;
 
+/* Whether nothing is in the area; what lies past the last column is free. */
 static bool occupancy_is_free(const occupancy* o, int row, int column, int rows, int columns)
 {
-	if (column + columns > o->columns)
-	{
-		return false;
-	}
+	const int end = wv_min(column + columns, o->columns);
 	for (int r = row; r < row + rows; ++r)
 	{
 		if (r >= o->rows)
 		{
 			return true;
 		}
-		for (int c = column; c < column + columns; ++c)
+		for (int c = column; c < end; ++c)
 		{
-			if (o->cells[(size_t)r * (size_t)o->columns + (size_t)c])
+			if (o->cells[(size_t)r * (size_t)o->stride + (size_t)c])
 			{
 				return false;
 			}
@@ -480,46 +554,50 @@ static bool occupancy_is_free(const occupancy* o, int row, int column, int rows,
 
 static bool occupancy_take(occupancy* o, const grid_rect* area)
 {
-	if (area->row_end > o->cap_rows)
+	if (area->row_end > o->cap_rows || o->columns > o->stride)
 	{
-		const int cap = wv_max(area->row_end, o->cap_rows * 2);
-		bool* cells = (bool*)dd_arena_array(o->arena, (size_t)cap * (size_t)o->columns, sizeof(bool), 1);
+		const int cap = area->row_end > o->cap_rows ? wv_max(area->row_end, o->cap_rows * 2) : o->cap_rows;
+		const int stride = o->columns > o->stride ? wv_max(o->columns, o->stride * 2) : o->stride;
+		bool* cells = (bool*)dd_arena_array(o->arena, (size_t)cap * (size_t)stride, sizeof(bool), 1);
 		if (!cells)
 		{
 			return false;
 		}
-		if (o->rows)
+		for (int r = 0; r < o->rows; ++r)
 		{
-			memcpy(cells, o->cells, (size_t)o->rows * (size_t)o->columns * sizeof(bool));
+			memcpy(cells + (size_t)r * (size_t)stride, o->cells + (size_t)r * (size_t)o->stride, (size_t)o->stride);
+			memset(cells + (size_t)r * (size_t)stride + o->stride, 0, (size_t)(stride - o->stride));
 		}
 		o->cells = cells;
 		o->cap_rows = cap;
+		o->stride = stride;
 	}
 	while (o->rows < area->row_end)
 	{
-		memset(o->cells + (size_t)o->rows * (size_t)o->columns, 0, (size_t)o->columns * sizeof(bool));
+		memset(o->cells + (size_t)o->rows * (size_t)o->stride, 0, (size_t)o->stride);
 		o->rows++;
 	}
 	for (int r = area->row_start; r < area->row_end; ++r)
 	{
 		for (int c = area->column_start; c < area->column_end && c < o->columns; ++c)
 		{
-			o->cells[(size_t)r * (size_t)o->columns + (size_t)c] = true;
+			o->cells[(size_t)r * (size_t)o->stride + (size_t)c] = true;
 		}
 	}
 	return true;
 }
 
 /* Sizes tracks to fit what lies in them and share the free space, as the CSS Grid track sizing algorithm does:
-   intrinsic minimums, growth up to their limits, the rest to the fr tracks, else stretched autos. False when the
-   arena refused the scratch it needs: the tracks are then positioned unsized. */
-static bool size_tracks(dd_arena* a, grid_track* tracks, int count, int available, bool definite, int gap)
+   intrinsic minimums, growth up to their limits, the rest to the fr tracks, else to the autos or around the tracks as
+   `content` has it. False when the arena refused the scratch it needs: the tracks are then positioned unsized. */
+static bool size_tracks(dd_arena* a, grid_track* tracks, int count, int available, bool definite, int gap,
+                        wv_flex_justify_content content)
 {
 	if (!count)
 	{
 		return true;
 	}
-	const int gaps = gap * (count - 1);
+	const int gaps = wv_px_gaps(gap, count - 1);
 	const dd_arena_mark mark = dd_arena_save(a);
 	int* picked = (int*)dd_arena_array(a, (size_t)count, sizeof(int), sizeof(int));
 	bool* inflexible = (bool*)dd_arena_array(a, (size_t)count, sizeof(bool), 1);
@@ -530,7 +608,7 @@ static bool size_tracks(dd_arena* a, grid_track* tracks, int count, int availabl
 		int used = gaps;
 		for (int i = 0; i < count; i++)
 		{
-			used += tracks[i].base;
+			used = wv_px_add(used, tracks[i].base);
 		}
 		int free_space = available - used;
 
@@ -587,7 +665,7 @@ static bool size_tracks(dd_arena* a, grid_track* tracks, int count, int availabl
 			{
 				if (track_is_flexible(&tracks[i]))
 				{
-					leftover += tracks[i].base;
+					leftover = wv_px_add(leftover, tracks[i].base);
 				}
 			}
 			float fr_size = 0;
@@ -603,7 +681,7 @@ static bool size_tracks(dd_arena* a, grid_track* tracks, int count, int availabl
 					}
 					if (inflexible[i])
 					{
-						share_space -= tracks[i].base;
+						share_space = wv_px_add(share_space, -tracks[i].base);
 					}
 					else
 					{
@@ -634,7 +712,7 @@ static bool size_tracks(dd_arena* a, grid_track* tracks, int count, int availabl
 				}
 			}
 		}
-		else if (total_fr <= 0 && free_space > 0)
+		else if (total_fr <= 0 && free_space > 0 && content == WV_FLEX_JUSTIFY_CONTENT_STRETCH)
 		{
 			/* With no fr track the auto tracks stretch to fill the container. */
 			int autos = 0;
@@ -678,10 +756,20 @@ static bool size_tracks(dd_arena* a, grid_track* tracks, int count, int availabl
 	dd_arena_restore(a, mark);
 
 	int position = 0;
+	int between = 0;
+	if (definite)
+	{
+		int used = gaps;
+		for (int i = 0; i < count; i++)
+		{
+			used = wv_px_add(used, tracks[i].base);
+		}
+		wv_justify(content, wv_max(0, available - used), count, &position, &between);
+	}
 	for (int i = 0; i < count; i++)
 	{
 		tracks[i].position = position;
-		position += tracks[i].base + gap;
+		position = wv_px_add(wv_px_add(position, tracks[i].base), gap + between);
 	}
 	return allocated;
 }
@@ -764,32 +852,90 @@ typedef struct placement
 	int column_span;
 } placement;
 
-static int gap_of(const wv_length* gap, int base)
+static wv_flex_align_items justify_of(const wv_box* item, const wv_computed* grid)
 {
-	return wv_length_is_predefined(gap) ? 0 : wv_max(0, wv_length_calc_percent(gap, base));
+	const wv_flex_align_items justify = item->css->justify_self;
+	return justify == WV_FLEX_ALIGN_ITEMS_AUTO ? grid->justify_items : justify;
 }
 
-static int layout_grid_items(wv_box* b, int content_width, dd_arena* a, bool* incomplete)
+/* The content width of an item that is only as wide as its content in columns `width` wide; -1 when it fills them or
+   has a width of its own. */
+static int fitted_width(wv_box* item, const wv_computed* grid, int width)
+{
+	const wv_flex_align_items justify = justify_of(item, grid);
+	if (width <= 0 || justify == WV_FLEX_ALIGN_ITEMS_STRETCH || justify == WV_FLEX_ALIGN_ITEMS_AUTO ||
+	    !wv_length_is_predefined(&item->css->width) || item->css->display == WV_DISPLAY_TABLE ||
+	    item->type == WV_EL_TABLE_WRAPPER)
+	{
+		return -1;
+	}
+	const int outer = wv_min(width, wv_box_max_content_width(item));
+	wv_box_resolve_box_edges(item, width);
+	return wv_max(0, outer - wv_box_cm_left(item) - wv_box_cm_right(item));
+}
+
+/* How far into `spare` pixels an alignment puts its item. */
+static int aligned(wv_flex_align_items align, int spare)
+{
+	return spare <= 0                              ? 0
+	       : align == WV_FLEX_ALIGN_ITEMS_CENTER   ? spare / 2
+	       : align == WV_FLEX_ALIGN_ITEMS_FLEX_END ? spare
+	                                               : 0;
+}
+
+static int by_order(const void* a, const void* b)
+{
+	const grid_item* x = (const grid_item*)a;
+	const grid_item* y = (const grid_item*)b;
+	const int ox = x->el->css->order;
+	const int oy = y->el->css->order;
+	return ox != oy ? (ox < oy ? -1 : 1) : x->index - y->index;
+}
+
+/* How wide the columns would be with all the room their items could use. */
+static int max_content_extent(dd_arena* a, const grid_track* tracks, int columns, const grid_item* items, int count,
+                              int gap)
+{
+	grid_track* own = (grid_track*)dd_arena_array(a, (size_t)columns, sizeof(grid_track), 8);
+	if (!own)
+	{
+		return -1;
+	}
+	memcpy(own, tracks, (size_t)columns * sizeof *own);
+	for (int i = 0; i < count; i++)
+	{
+		grid_track* track = &own[wv_min(items[i].area.column_start, columns - 1)];
+		if (items[i].area.column_end - items[i].area.column_start == 1 && track_is_flexible(track))
+		{
+			track->base = wv_max(track->base, items[i].max_content);
+		}
+	}
+	(void)size_tracks(a, own, columns, 0, false, gap, WV_FLEX_JUSTIFY_CONTENT_STRETCH);
+	return tracks_extent(own, columns);
+}
+
+static int layout_grid_items(wv_box* b, int content_width, bool fits, dd_arena* a, bool* incomplete)
 {
 	const wv_computed* cs = b->css;
 
 	int definite_height = 0;
 	const bool height_definite = wv_box_get_predefined_height(b, &definite_height) && definite_height > 0;
-	const int column_gap = gap_of(&cs->column_gap, content_width);
-	const int row_gap = gap_of(&cs->row_gap, height_definite ? definite_height : 0);
+	const int column_gap = wv_gap_of(&cs->column_gap, content_width);
+	const int row_gap = wv_gap_of(&cs->row_gap, height_definite ? definite_height : 0);
 
 	int area_rows = 0;
 	int area_columns = 0;
+	track_room room = {b, content_width, column_gap, false};
 	grid_areas areas = {0};
 	parse_areas(a, or_empty(cs->grid_template_areas), &areas, &area_rows, &area_columns);
 	track_sizes column_sizes = {0};
 	track_sizes row_sizes = {0};
 	track_sizes auto_columns = {0};
 	track_sizes auto_rows = {0};
-	parse_track_list(a, or_empty(cs->grid_template_columns), &column_sizes);
-	parse_track_list(a, or_empty(cs->grid_template_rows), &row_sizes);
-	parse_track_list(a, or_empty(cs->grid_auto_columns), &auto_columns);
-	parse_track_list(a, or_empty(cs->grid_auto_rows), &auto_rows);
+	parse_track_list(a, or_empty(cs->grid_template_columns), &column_sizes, &room, false);
+	parse_track_list(a, or_empty(cs->grid_template_rows), &row_sizes, NULL, false);
+	parse_track_list(a, or_empty(cs->grid_auto_columns), &auto_columns, NULL, false);
+	parse_track_list(a, or_empty(cs->grid_auto_rows), &auto_rows, NULL, false);
 	/* A refused push, copy or string in the parses above leaves a->failed set. */
 	if (a->failed)
 	{
@@ -798,7 +944,7 @@ static int layout_grid_items(wv_box* b, int content_width, dd_arena* a, bool* in
 	const int explicit_columns = wv_max((int)column_sizes.len, area_columns);
 	const int explicit_rows = wv_max((int)row_sizes.len, area_rows);
 
-	/* The items: the in-flow children. Text runs and positioned children take no cell. */
+	/* The items: the in-flow children. Positioned children take no cell. */
 	grid_item* items = (grid_item*)dd_arena_array(a, b->children.len + 1u, sizeof(grid_item), 8);
 	placement* placements = (placement*)dd_arena_array(a, b->children.len + 1u, sizeof(placement), 4);
 	if (!items || !placements)
@@ -808,10 +954,11 @@ static int layout_grid_items(wv_box* b, int content_width, dd_arena* a, bool* in
 		return 0;
 	}
 	int count = 0;
+	bool ordered = false;
 	for (uint32_t c = 0; c < b->children.len; c++)
 	{
 		wv_box* child = b->children.p[c];
-		if (wv_box_is_text(child) || wv_box_display(child) == WV_DISPLAY_NONE || child->skip)
+		if (wv_box_display(child) == WV_DISPLAY_NONE || child->skip)
 		{
 			continue;
 		}
@@ -823,9 +970,16 @@ static int layout_grid_items(wv_box* b, int content_width, dd_arena* a, bool* in
 		}
 		memset(&items[count], 0, sizeof items[count]);
 		items[count].el = child;
+		items[count].index = count;
+		ordered = ordered || child->css->order != 0;
 		items[count].min_content = -1;
 		items[count].max_content = -1;
 		count++;
+	}
+
+	if (ordered)
+	{
+		qsort(items, (size_t)count, sizeof *items, by_order);
 	}
 
 	/* Definite placements first; the columns grow to hold any placed outside the explicit grid. */
@@ -851,7 +1005,7 @@ static int layout_grid_items(wv_box* b, int content_width, dd_arena* a, bool* in
 	{
 		*incomplete = true;
 	}
-	occupancy cells = {a, NULL, 0, 0, columns};
+	occupancy cells = {a, NULL, 0, 0, columns, 0};
 	for (int i = 0; i < count; ++i)
 	{
 		if (placements[i].row_definite && placements[i].column_definite)
@@ -863,7 +1017,8 @@ static int layout_grid_items(wv_box* b, int content_width, dd_arena* a, bool* in
 		}
 	}
 
-	/* Items locked to a row take the first columns free in it. */
+	/* Items locked to a row take the first columns free in it, new ones once it is full. */
+	const int most_columns = wv_max(columns, GRID_MAX_TRACKS);
 	for (int i = 0; i < count; ++i)
 	{
 		const placement* p = &placements[i];
@@ -873,11 +1028,14 @@ static int layout_grid_items(wv_box* b, int content_width, dd_arena* a, bool* in
 		}
 		grid_rect* area = &items[i].area;
 		int column = 0;
-		while (column + p->column_span < columns &&
+		while (column < columns &&
 		       !occupancy_is_free(&cells, area->row_start, column, area->row_end - area->row_start, p->column_span))
 		{
 			++column;
 		}
+		column = wv_min(column, most_columns - p->column_span);
+		columns = wv_max(columns, column + p->column_span);
+		cells.columns = columns;
 		area->column_start = column;
 		area->column_end = column + p->column_span;
 		if (!occupancy_take(&cells, area))
@@ -946,9 +1104,15 @@ static int layout_grid_items(wv_box* b, int content_width, dd_arena* a, bool* in
 	}
 
 	int rows = wv_max(1, explicit_rows);
+	int used_columns = 1;
 	for (int i = 0; i < count; i++)
 	{
 		rows = wv_max(rows, items[i].area.row_end);
+		used_columns = wv_max(used_columns, items[i].area.column_end);
+	}
+	if (room.fits)
+	{
+		columns = wv_min(columns, used_columns);
 	}
 
 	grid_track* column_tracks = make_tracks(a, &column_sizes, &auto_columns, columns);
@@ -1011,10 +1175,10 @@ static int layout_grid_items(wv_box* b, int content_width, dd_arena* a, bool* in
 		{
 			continue;
 		}
-		int spanned = column_gap * (end - start - 1);
+		int spanned = wv_px_gaps(column_gap, end - start - 1);
 		for (int c = start; c < end; ++c)
 		{
-			spanned += column_tracks[c].base;
+			spanned = wv_px_add(spanned, column_tracks[c].base);
 		}
 		const int deficit = item->min_content - spanned;
 		if (deficit <= 0)
@@ -1033,12 +1197,19 @@ static int layout_grid_items(wv_box* b, int content_width, dd_arena* a, bool* in
 			{
 				continue;
 			}
-			column_tracks[c].base += deficit / intrinsic + (k < deficit % intrinsic ? 1 : 0);
+			column_tracks[c].base = wv_px_add(column_tracks[c].base,
+			                                  deficit / intrinsic + (k < deficit % intrinsic ? 1 : 0));
 			column_tracks[c].limit = wv_max(column_tracks[c].limit, column_tracks[c].base);
 			k++;
 		}
 	}
-	if (!size_tracks(a, column_tracks, columns, content_width, true, column_gap))
+	int column_room = content_width;
+	if (fits)
+	{
+		const int widest = max_content_extent(a, column_tracks, columns, items, count, column_gap);
+		column_room = widest < 0 ? column_room : wv_min(column_room, widest);
+	}
+	if (!size_tracks(a, column_tracks, columns, column_room, true, column_gap, cs->justify_content))
 	{
 		*incomplete = true;
 	}
@@ -1051,9 +1222,10 @@ static int layout_grid_items(wv_box* b, int content_width, dd_arena* a, bool* in
 		const int width = wv_max(0, span_extent(column_tracks, columns, item->area.column_start,
 		                                        wv_min(item->area.column_end, columns)));
 		/* Measuring left the item laid out at the container's width; it need not be laid out at it again. */
-		if (!(item->max_content >= 0 && width == wv_max(1, content_width)))
+		const int fitted = fitted_width(item->el, cs, width);
+		if (fitted >= 0 || !(item->max_content >= 0 && width == wv_max(1, content_width)))
 		{
-			(void)wv_box_render(item->el, 0, 0, width, false);
+			(void)wv_box_render_given(item->el, 0, 0, width, fitted);
 		}
 		const int height = wv_box_height(item->el);
 		const int start = item->area.row_start;
@@ -1077,10 +1249,10 @@ static int layout_grid_items(wv_box* b, int content_width, dd_arena* a, bool* in
 		{
 			continue;
 		}
-		int spanned = row_gap * (end - start - 1);
+		int spanned = wv_px_gaps(row_gap, end - start - 1);
 		for (int r = start; r < end; ++r)
 		{
-			spanned += row_tracks[r].base;
+			spanned = wv_px_add(spanned, row_tracks[r].base);
 		}
 		const int deficit = wv_box_height(item->el) - spanned;
 		if (deficit <= 0)
@@ -1096,10 +1268,10 @@ static int layout_grid_items(wv_box* b, int content_width, dd_arena* a, bool* in
 				break;
 			}
 		}
-		target->base += deficit;
+		target->base = wv_px_add(target->base, deficit);
 		target->limit = wv_max(target->limit, target->base);
 	}
-	if (!size_tracks(a, row_tracks, rows, definite_height, height_definite, row_gap))
+	if (!size_tracks(a, row_tracks, rows, definite_height, height_definite, row_gap, cs->align_content))
 	{
 		*incomplete = true;
 	}
@@ -1117,31 +1289,35 @@ static int layout_grid_items(wv_box* b, int content_width, dd_arena* a, bool* in
 		el->pos.x += x;
 		el->pos.y += y;
 
-		const wv_flex_align_items align = el->css->align_self;
-		const int room = height - wv_box_height(el);
+		const wv_flex_align_items align = el->css->align_self == WV_FLEX_ALIGN_ITEMS_AUTO ? cs->align_items
+		                                                                                  : el->css->align_self;
+		const int room_down = height - wv_box_height(el);
 		if (align == WV_FLEX_ALIGN_ITEMS_STRETCH && wv_length_is_predefined(&el->css->height))
 		{
-			if (room > 0)
+			if (room_down > 0)
 			{
-				el->pos.height += room;
+				wv_box_stretch(el, wv_px_add(el->pos.height, room_down));
 			}
 		}
-		else if (room > 0 && (align == WV_FLEX_ALIGN_ITEMS_CENTER || align == WV_FLEX_ALIGN_ITEMS_FLEX_END))
+		else
 		{
-			el->pos.y += align == WV_FLEX_ALIGN_ITEMS_CENTER ? room / 2 : room;
+			el->pos.y += aligned(align, room_down);
 		}
+		const int width = span_extent(column_tracks, columns, item->area.column_start,
+		                              wv_min(item->area.column_end, columns));
+		el->pos.x += aligned(justify_of(el, cs), width - wv_box_width(el));
 	}
 
 	b->pos.height = tracks_extent(row_tracks, rows);
 	return tracks_extent(column_tracks, columns);
 }
 
-int wv_box_layout_grid(wv_box* b, int content_width)
+int wv_box_layout_grid(wv_box* b, int content_width, bool fits)
 {
 	dd_arena* scratch = &b->doc->scratch;
 	const dd_arena_mark mark = dd_arena_save(scratch);
 	bool incomplete = false;
-	const int width = layout_grid_items(b, content_width, scratch, &incomplete);
+	const int width = layout_grid_items(b, content_width, fits, scratch, &incomplete);
 	if (incomplete && b->doc->view.diagnostic != NULL)
 	{
 		b->doc->view.diagnostic(b->doc->view.ctx, (dd_string)DD_STR("Grid layout is incomplete: out of memory."));

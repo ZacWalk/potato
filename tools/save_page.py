@@ -9,6 +9,7 @@ from the network and are not saved.
     python tools/save_page.py https://en.wikipedia.org/wiki/Potato test-files/wikipedia-potato.html
 """
 
+import gzip
 import html
 import re
 import sys
@@ -27,7 +28,11 @@ def fetch(url: str) -> str:
     request = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
     with urllib.request.urlopen(request, timeout=60) as response:
         charset = response.headers.get_content_charset() or "utf-8"
-        return response.read().decode(charset, errors="replace")
+        body = response.read()
+    # Some servers compress what was not asked for compressed.
+    if body[:2] == b"\x1f\x8b":
+        body = gzip.decompress(body)
+    return body.decode(charset, errors="replace")
 
 
 def attribute(tag: str, name: str) -> str | None:

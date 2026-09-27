@@ -209,6 +209,31 @@ static void scanner_charset_detection(dd_test* t)
 	wv_set_host(prev);
 }
 
+/* A reference without its semicolon, before '=' or a letter or digit, is the text of an address and not a character. */
+static void scanner_bare_references_in_attributes(dd_test* t)
+{
+	dd_arena a;
+	dd_arena_init_growable(&a, t->alloc, 0);
+
+	const char* dumped = dump_tokens(&a,
+	                                 (dd_string)DD_STR("<a href=\"/x?a=1&copy=2&lt3&amp;b\" alt='&copy;'>&copy=</a>"));
+	DD_EXPECT_STR(t, "<a href=/x?a=1&copy=2&lt3&b alt=\xC2\xA9 w:\xC2\xA9= </a", wv_s(dumped));
+
+	dd_arena_free(&a);
+}
+
+/* A title and a textarea hold text alone: references are decoded and tags are not. */
+static void scanner_escapable_text_elements(dd_test* t)
+{
+	dd_arena a;
+	dd_arena_init_growable(&a, t->alloc, 0);
+
+	const char* dumped = dump_tokens(&a, (dd_string)DD_STR("<title>a&amp;<b></title><textarea></p></textarea>z"));
+	DD_EXPECT_STR(t, "<title w:a w:&<b> </title <textarea w:</p> </textarea w:z", wv_s(dumped));
+
+	dd_arena_free(&a);
+}
+
 static const dd_test_case scanner_cases[] = {
 	{"tags_and_attributes", scanner_tags_and_attributes},
 	{"unquoted_and_empty_attributes", scanner_unquoted_and_empty_attributes},
@@ -221,6 +246,8 @@ static const dd_test_case scanner_cases[] = {
 	{"raw_text_end_needs_delimiter", scanner_raw_text_end_needs_delimiter},
 	{"malformed_markup_terminates", scanner_malformed_markup_terminates},
 	{"charset_detection", scanner_charset_detection},
+	{"bare_references_in_attributes", scanner_bare_references_in_attributes},
+	{"escapable_text_elements", scanner_escapable_text_elements},
 };
 
 const dd_test_suite wv_scanner_suite = {"scanner", scanner_cases, sizeof scanner_cases / sizeof scanner_cases[0]};

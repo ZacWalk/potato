@@ -53,6 +53,22 @@ center {
     display: block;
 }
 
+/* It centres the tables in it as well as the text, but not those inside them. */
+center table, div[align="center"] table, table center table {
+    margin-left: auto;
+    margin-right: auto;
+}
+
+/* The pages that use it predate standards mode, where a table does not inherit the alignment. */
+center table {
+    text-align: left;
+}
+
+table table {
+    margin-left: 0;
+    margin-right: 0;
+}
+
 a:link {
     text-decoration: underline;
     color: #00f;
@@ -291,6 +307,43 @@ input, textarea, keygen, select, button, isindex {
     text-indent: 0;
     text-shadow: none;
     display: inline-block;
+    text-align: left;
+    font: 13.333px Arial, sans-serif;
+    border: 1px solid #767676;
+    padding: 1px 2px;
+    background-color: #fff;
+}
+
+textarea {
+    font-family: monospace;
+    white-space: pre-wrap;
+    padding: 2px;
+    width: 180px;
+    min-height: 30px;
+}
+
+button, input[type="submit"], input[type="reset"], input[type="button"], input[type="file"] {
+    text-align: center;
+    padding: 1px 6px;
+    border-radius: 3px;
+    background-color: #efefef;
+    cursor: pointer;
+}
+
+input[type="checkbox"], input[type="radio"] {
+    margin: 3px 3px 3px 4px;
+    padding: 0;
+    border-radius: 2px;
+}
+
+input[type="radio"] {
+    border-radius: 50%;
+}
+
+input[type="range"], input[type="image"] {
+    border: none;
+    padding: 0;
+    background-color: transparent;
 }
 
     input[type="hidden"] {
@@ -375,7 +428,12 @@ legend {
 }
 
 summary {
-    display: block;
+    display: list-item;
+    list-style: disclosure-closed inside;
+}
+
+details[open] > summary {
+    list-style-type: disclosure-open;
 }
 
 /* A closed disclosure shows its summary alone. */

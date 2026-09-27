@@ -1,11 +1,11 @@
 /* wv_style.c - CSS declarations and their shorthands, the values they declare, media queries, selectors and
-   their specificity, the stylesheet with its at-rules and buckets, and the renderer that paints through the
-   host's device. */
+   their specificity, and the stylesheet with its at-rules and buckets. */
 
 #include "wv_internal.h"
 
 const char wv_prop_strings[] =
-	"-potato-border-spacing-x;-potato-border-spacing-y;-potato-mask;align-items;align-self;"
+	"-potato-border-spacing-x;-potato-border-spacing-y;-potato-mask-baseurl;-potato-mask-image;"
+	"-potato-mask-position;-potato-mask-repeat;-potato-mask-size;align-content;align-items;align-self;"
 	"background-attachment;background-clip;background-color;background-image;"
 	"background-image-baseurl;background-origin;background-position;background-repeat;"
 	"background-size;border-bottom-color;border-bottom-left-radius-x;border-bottom-left-radius-y;"
@@ -16,17 +16,17 @@ const char wv_prop_strings[] =
 	"border-top-left-radius-y;border-top-right-radius-x;border-top-right-radius-y;border-top-style;"
 	"border-top-width;border-width;bottom;box-sizing;caption-side;"
 	"clear;color;column-gap;content;cursor;"
-	"display;flex-basis;flex-direction;flex-grow;"
+	"display;fill;flex-basis;flex-direction;flex-grow;"
 	"flex-shrink;flex-wrap;float;font-family;"
 	"font-size;font-style;font-variant;font-weight;"
-	"gap;grid-auto-columns;grid-auto-flow;grid-auto-rows;"
+	"grid-auto-columns;grid-auto-flow;grid-auto-rows;"
 	"grid-column-end;grid-column-start;grid-row-end;grid-row-start;"
 	"grid-template-areas;grid-template-columns;grid-template-rows;"
-	"height;justify-content;justify-self;left;"
+	"height;justify-content;justify-items;justify-self;left;"
 	"line-height;list-style-image;list-style-image-baseurl;list-style-position;"
 	"list-style-type;margin-bottom;margin-left;margin-right;"
 	"margin-top;max-height;max-width;min-height;"
-	"min-width;overflow;padding-bottom;padding-left;"
+	"min-width;object-fit;opacity;order;overflow;padding-bottom;padding-left;"
 	"padding-right;padding-top;position;right;row-gap;"
 	"text-align;text-decoration;text-indent;text-transform;"
 	"top;vertical-align;visibility;white-space;"
@@ -38,15 +38,145 @@ wv_prop wv_prop_from_name(const char* name)
 	return i < 0 ? WV_PROP_UNKNOWN : (wv_prop)i;
 }
 
+#define SIDES(prefix, suffix)                                                                                          \
+	prefix "top" suffix ";" prefix "right" suffix ";" prefix "bottom" suffix ";" prefix "left" suffix
+#define ONE_BORDER(side) "border-" side "-width;border-" side "-style;border-" side "-color"
+#define ONE_CORNER(corner) "border-" corner "-radius-x;border-" corner "-radius-y"
+
+/* The shorthands wv_style_add_property expands, and the properties of wv_prop_strings each one sets. */
+static const struct
+{
+	const char* name;
+	const char* longhands;
+} g_shorthands[] = {
+	{"background", "background-color;background-image;background-image-baseurl;background-repeat;background-origin;"
+                   "background-clip;background-attachment;background-position;background-size"},
+	{"border", ONE_BORDER("top") ";" ONE_BORDER("right") ";" ONE_BORDER("bottom") ";" ONE_BORDER("left")},
+	{"border-block", ONE_BORDER("top") ";" ONE_BORDER("bottom")},
+	{"border-bottom", ONE_BORDER("bottom")},
+	{"border-bottom-left-radius", ONE_CORNER("bottom-left")},
+	{"border-bottom-right-radius", ONE_CORNER("bottom-right")},
+	{"border-color", SIDES("border-", "-color")},
+	{"border-inline", ONE_BORDER("left") ";" ONE_BORDER("right")},
+	{"border-left", ONE_BORDER("left")},
+	{"border-radius",
+     ONE_CORNER("top-left") ";" ONE_CORNER("top-right") ";" ONE_CORNER("bottom-right") ";" ONE_CORNER("bottom-left")},
+	{"border-right", ONE_BORDER("right")},
+	{"border-spacing", "-potato-border-spacing-x;-potato-border-spacing-y"},
+	{"border-style", SIDES("border-", "-style")},
+	{"border-top", ONE_BORDER("top")},
+	{"border-top-left-radius", ONE_CORNER("top-left")},
+	{"border-top-right-radius", ONE_CORNER("top-right")},
+	{"border-width", SIDES("border-", "-width")},
+	{"flex", "flex-grow;flex-shrink;flex-basis"},
+	{"flex-flow", "flex-direction;flex-wrap"},
+	{"font", "font-style;font-variant;font-weight;font-size;line-height;font-family"},
+	{"gap", "row-gap;column-gap"},
+	{"grid-area", "grid-row-start;grid-column-start;grid-row-end;grid-column-end"},
+	{"grid-column", "grid-column-start;grid-column-end"},
+	{"grid-gap", "row-gap;column-gap"},
+	{"grid-row", "grid-row-start;grid-row-end"},
+	{"grid-template", "grid-template-rows;grid-template-columns;grid-template-areas"},
+	{"inset", SIDES("", "")},
+	{"inset-block", "top;bottom"},
+	{"inset-inline", "left;right"},
+	{"list-style", "list-style-type;list-style-position;list-style-image;list-style-image-baseurl"},
+	{"margin", SIDES("margin-", "")},
+	{"margin-block", "margin-top;margin-bottom"},
+	{"margin-inline", "margin-left;margin-right"},
+	{"mask", "-potato-mask-image;-potato-mask-baseurl;-potato-mask-position;-potato-mask-repeat;-potato-mask-size"},
+	{"mask-image", "-potato-mask-image;-potato-mask-baseurl"},
+	{"padding", SIDES("padding-", "")},
+	{"padding-block", "padding-top;padding-bottom"},
+	{"padding-inline", "padding-left;padding-right"},
+	{"place-content", "align-content;justify-content"},
+	{"place-items", "align-items;justify-items"},
+	{"place-self", "align-self;justify-self"},
+};
+
+/* The flow-relative properties, by the physical one each is in the horizontal, left to right text the engine sets,
+   and other names for one property. */
+static const char* const g_synonyms[][2] = {
+	{"-webkit-background-clip", "background-clip"},
+	{"-webkit-mask", "mask"},
+	{"-webkit-mask-image", "mask-image"},
+	{"-webkit-mask-position", "-potato-mask-position"},
+	{"-webkit-mask-repeat", "-potato-mask-repeat"},
+	{"-webkit-mask-size", "-potato-mask-size"},
+	{"-webkit-text-fill-color", "color"},
+	{"block-size", "height"},
+	{"border-block-end", "border-bottom"},
+	{"border-block-end-color", "border-bottom-color"},
+	{"border-block-end-style", "border-bottom-style"},
+	{"border-block-end-width", "border-bottom-width"},
+	{"border-block-start", "border-top"},
+	{"border-block-start-color", "border-top-color"},
+	{"border-block-start-style", "border-top-style"},
+	{"border-block-start-width", "border-top-width"},
+	{"border-end-end-radius", "border-bottom-right-radius"},
+	{"border-end-start-radius", "border-bottom-left-radius"},
+	{"border-inline-end", "border-right"},
+	{"border-inline-end-color", "border-right-color"},
+	{"border-inline-end-style", "border-right-style"},
+	{"border-inline-end-width", "border-right-width"},
+	{"border-inline-start", "border-left"},
+	{"border-inline-start-color", "border-left-color"},
+	{"border-inline-start-style", "border-left-style"},
+	{"border-inline-start-width", "border-left-width"},
+	{"border-start-end-radius", "border-top-right-radius"},
+	{"border-start-start-radius", "border-top-left-radius"},
+	{"grid-column-gap", "column-gap"},
+	{"grid-row-gap", "row-gap"},
+	{"inline-size", "width"},
+	{"inset-block-end", "bottom"},
+	{"inset-block-start", "top"},
+	{"inset-inline-end", "right"},
+	{"inset-inline-start", "left"},
+	{"margin-block-end", "margin-bottom"},
+	{"margin-block-start", "margin-top"},
+	{"margin-inline-end", "margin-right"},
+	{"margin-inline-start", "margin-left"},
+	{"mask-position", "-potato-mask-position"},
+	{"mask-repeat", "-potato-mask-repeat"},
+	{"mask-size", "-potato-mask-size"},
+	{"max-block-size", "max-height"},
+	{"max-inline-size", "max-width"},
+	{"min-block-size", "min-height"},
+	{"min-inline-size", "min-width"},
+	{"padding-block-end", "padding-bottom"},
+	{"padding-block-start", "padding-top"},
+	{"padding-inline-end", "padding-right"},
+	{"padding-inline-start", "padding-left"},
+};
+
+static const char* longhands_of(const char* name)
+{
+	for (size_t i = 0; i < sizeof g_shorthands / sizeof g_shorthands[0]; i++)
+	{
+		if (wv_eq(name, g_shorthands[i].name))
+		{
+			return g_shorthands[i].longhands;
+		}
+	}
+	return NULL;
+}
+
+/* The property a synonym stands for; any other name as it is. */
+static const char* physical_name(const char* name)
+{
+	for (size_t i = 0; i < sizeof g_synonyms / sizeof g_synonyms[0]; i++)
+	{
+		if (wv_eq(name, g_synonyms[i][0]))
+		{
+			return g_synonyms[i][1];
+		}
+	}
+	return name;
+}
+
 bool wv_style_is_known_property(const char* name)
 {
-	/* The shorthands wv_style_add_property expands into the properties of wv_prop_strings. */
-	static const char shorthands[] =
-		"background;border;border-left;border-right;border-top;border-bottom;border-color;border-style;"
-		"border-radius;border-top-left-radius;border-top-right-radius;border-bottom-left-radius;"
-		"border-bottom-right-radius;font;list-style;margin;padding;flex;flex-flow;grid-template;grid-area;"
-		"grid-row;grid-column;grid-gap;grid-row-gap;grid-column-gap";
-	return wv_prop_from_name(name) != WV_PROP_UNKNOWN || wv_value_in_list(name, shorthands);
+	return wv_prop_from_name(name) != WV_PROP_UNKNOWN || longhands_of(name) || physical_name(name) != name;
 }
 
 static uint32_t decl_lower_bound(const wv_decl* p, uint32_t len, wv_prop id)
@@ -106,6 +236,28 @@ const char* wv_style_get(const wv_style* st, wv_prop id)
 }
 
 /* ---- Declared values --------------------------------------------------------------------------------------- */
+
+/* The keyword a value the property's list leaves out is laid out as, or -1. */
+static int keyword_synonym(wv_prop id, const char* text)
+{
+	if (id == WV_PROP_ALIGN_ITEMS || id == WV_PROP_ALIGN_SELF || id == WV_PROP_JUSTIFY_ITEMS ||
+	    id == WV_PROP_JUSTIFY_SELF)
+	{
+		return wv_value_in_list(text, "start;self-start;left") ? WV_FLEX_ALIGN_ITEMS_FLEX_START
+		       : wv_value_in_list(text, "end;self-end;right")  ? WV_FLEX_ALIGN_ITEMS_FLEX_END
+		       : wv_ieq(text, "safe center")                   ? WV_FLEX_ALIGN_ITEMS_CENTER
+		                                                       : -1;
+	}
+	if (id == WV_PROP_JUSTIFY_CONTENT || id == WV_PROP_ALIGN_CONTENT)
+	{
+		return wv_value_in_list(text, "start;left;baseline") ? WV_FLEX_JUSTIFY_CONTENT_FLEX_START
+		       : wv_value_in_list(text, "end;right")         ? WV_FLEX_JUSTIFY_CONTENT_FLEX_END
+		       : wv_ieq(text, "safe center")                 ? WV_FLEX_JUSTIFY_CONTENT_CENTER
+		       : wv_ieq(text, "normal")                      ? WV_FLEX_JUSTIFY_CONTENT_STRETCH
+		                                                     : -1;
+	}
+	return id == WV_PROP_OVERFLOW && wv_ieq(text, "clip") ? WV_OVERFLOW_HIDDEN : -1;
+}
 
 wv_value wv_parse_css_value(wv_prop id, const char* declared)
 {
@@ -189,7 +341,6 @@ wv_value wv_parse_css_value(wv_prop id, const char* declared)
 	case WV_PROP_BORDER_RIGHT_WIDTH:
 	case WV_PROP_BORDER_TOP_WIDTH:
 	case WV_PROP_BORDER_BOTTOM_WIDTH: length_keywords = WV_BORDER_WIDTH_STRINGS; break;
-	case WV_PROP_GAP:
 	case WV_PROP_ROW_GAP:
 	case WV_PROP_COLUMN_GAP: length_keywords = "normal"; break;
 	case WV_PROP_FONT_SIZE: length_keywords = WV_FONT_SIZE_STRINGS; break;
@@ -207,10 +358,13 @@ wv_value wv_parse_css_value(wv_prop id, const char* declared)
 	case WV_PROP_BORDER_BOTTOM_STYLE: keywords = WV_BORDER_STYLE_STRINGS; break;
 	case WV_PROP_BORDER_COLLAPSE: keywords = WV_BORDER_COLLAPSE_STRINGS; break;
 	case WV_PROP_ALIGN_ITEMS:
-	case WV_PROP_ALIGN_SELF: keywords = WV_FLEX_ALIGN_ITEMS_STRINGS; break;
+	case WV_PROP_ALIGN_SELF:
+	case WV_PROP_JUSTIFY_ITEMS:
+	case WV_PROP_JUSTIFY_SELF: keywords = WV_FLEX_ALIGN_ITEMS_STRINGS; break;
 	case WV_PROP_BACKGROUND_ATTACHMENT: keywords = WV_BACKGROUND_ATTACHMENT_STRINGS; break;
 	case WV_PROP_BACKGROUND_CLIP:
 	case WV_PROP_BACKGROUND_ORIGIN: keywords = WV_BACKGROUND_BOX_STRINGS; break;
+	case WV_PROP_POTATO_MASK_REPEAT:
 	case WV_PROP_BACKGROUND_REPEAT: keywords = WV_BACKGROUND_REPEAT_STRINGS; break;
 	case WV_PROP_BOX_SIZING: keywords = WV_BOX_SIZING_STRINGS; break;
 	case WV_PROP_CAPTION_SIDE: keywords = WV_CAPTION_SIDE_STRINGS; break;
@@ -218,15 +372,18 @@ wv_value wv_parse_css_value(wv_prop id, const char* declared)
 	case WV_PROP_FLOAT: keywords = WV_ELEMENT_FLOAT_STRINGS; break;
 	case WV_PROP_FLEX_DIRECTION: keywords = WV_FLEX_DIRECTION_STRINGS; break;
 	case WV_PROP_FLEX_WRAP: keywords = WV_FLEX_WRAP_STRINGS; break;
+	case WV_PROP_ALIGN_CONTENT:
 	case WV_PROP_JUSTIFY_CONTENT: keywords = WV_FLEX_JUSTIFY_CONTENT_STRINGS; break;
 	case WV_PROP_LIST_STYLE_POSITION: keywords = WV_LIST_STYLE_POSITION_STRINGS; break;
 	case WV_PROP_LIST_STYLE_TYPE: keywords = WV_LIST_STYLE_TYPE_STRINGS; break;
+	case WV_PROP_OBJECT_FIT: keywords = WV_OBJECT_FIT_STRINGS; break;
 	case WV_PROP_OVERFLOW: keywords = WV_OVERFLOW_STRINGS; break;
 	case WV_PROP_TEXT_TRANSFORM: keywords = WV_TEXT_TRANSFORM_STRINGS; break;
 	case WV_PROP_VERTICAL_ALIGN: keywords = WV_VERTICAL_ALIGN_STRINGS; break;
 	case WV_PROP_VISIBILITY: keywords = WV_VISIBILITY_STRINGS; break;
-	case WV_PROP_POTATO_MASK:
+	case WV_PROP_ORDER:
 	case WV_PROP_FLEX_GROW:
+	case WV_PROP_OPACITY:
 	case WV_PROP_FLEX_SHRINK: number = true; break;
 	case WV_PROP_Z_INDEX:
 		/* auto is the integer 0, as wv_stoi reads it. The integer is kept exactly in keyword: a float cannot hold
@@ -261,10 +418,6 @@ wv_value wv_parse_css_value(wv_prop id, const char* declared)
 	case WV_PROP_POSITION:
 		value.type = WV_VALUE_KEYWORD;
 		value.keyword = wv_value_index(text, WV_ELEMENT_POSITION_STRINGS, -1);
-		if (wv_ieq(text, "sticky"))
-		{
-			value.keyword = WV_ELEMENT_POSITION_RELATIVE;
-		}
 		return value;
 	case WV_PROP_TEXT_ALIGN:
 		value.type = WV_VALUE_KEYWORD;
@@ -321,6 +474,10 @@ wv_value wv_parse_css_value(wv_prop id, const char* declared)
 			}
 		}
 		return value;
+	case WV_PROP_POTATO_MASK_BASEURL:
+	case WV_PROP_POTATO_MASK_IMAGE:
+	case WV_PROP_POTATO_MASK_POSITION:
+	case WV_PROP_POTATO_MASK_SIZE:
 	case WV_PROP_BACKGROUND_IMAGE:
 	case WV_PROP_BACKGROUND_IMAGE_BASEURL:
 	case WV_PROP_BACKGROUND_POSITION:
@@ -331,6 +488,7 @@ wv_value wv_parse_css_value(wv_prop id, const char* declared)
 	case WV_PROP_BORDER_WIDTH:
 	case WV_PROP_CONTENT:
 	case WV_PROP_CURSOR:
+	case WV_PROP_FILL:
 	case WV_PROP_FONT_FAMILY:
 	case WV_PROP_FONT_VARIANT:
 	case WV_PROP_GRID_AUTO_COLUMNS:
@@ -343,7 +501,6 @@ wv_value wv_parse_css_value(wv_prop id, const char* declared)
 	case WV_PROP_GRID_TEMPLATE_AREAS:
 	case WV_PROP_GRID_TEMPLATE_COLUMNS:
 	case WV_PROP_GRID_TEMPLATE_ROWS:
-	case WV_PROP_JUSTIFY_SELF:
 	case WV_PROP_LIST_STYLE_IMAGE:
 	case WV_PROP_LIST_STYLE_IMAGE_BASEURL:
 	case WV_PROP_TEXT_DECORATION:
@@ -355,11 +512,21 @@ wv_value wv_parse_css_value(wv_prop id, const char* declared)
 	{
 		value.type = WV_VALUE_KEYWORD;
 		value.keyword = wv_value_index(text, keywords, -1);
+		if (value.keyword < 0)
+		{
+			value.keyword = keyword_synonym(id, text);
+		}
 	}
 	else if (length_keywords)
 	{
 		value.type = WV_VALUE_LENGTH;
 		wv_length_from_string(&value.length, text, length_keywords, 0);
+		if (wv_eq(length_keywords, WV_BORDER_WIDTH_STRINGS) && wv_length_is_predefined(&value.length))
+		{
+			static const float widths[] = {1.0f, 3.0f, 5.0f};
+			const int width = wv_value_index(text, WV_BORDER_WIDTH_STRINGS, -1);
+			wv_length_set(&value.length, width < 0 ? 0.0f : widths[width], WV_CSS_UNITS_PX);
+		}
 	}
 	else if (color)
 	{
@@ -544,10 +711,13 @@ static void add_parsed_id(wv_style* st, dd_arena* a, wv_prop id, const char* val
 			d->value = wv_strndup(a, val, len);
 			d->important = important;
 			d->parsed = wv_parse_css_value(id, d->value);
+			d->shorthand = NULL;
+			d->baseurl = NULL;
 		}
 		return;
 	}
 	wv_decl d;
+	memset(&d, 0, sizeof d);
 	d.id = id;
 	d.important = important;
 	d.value = wv_strndup(a, val, len);
@@ -596,27 +766,90 @@ static void add_parsed2(wv_style* st, dd_arena* a, const char* name, const char*
 	add_parsed(st, a, wv_concat(a, name, suffix), val, important);
 }
 
-static void parse_short_border(wv_style* st, dd_arena* a, const char* key, const char* val, bool important)
+/* Declares every property the shorthand sets as its text, to be expanded once the element's variables are known. */
+static void add_pending(wv_style* st, dd_arena* a, const char* name, const char* longhands, const char* val,
+                        const char* baseurl, bool important)
 {
-	const wv_strs tokens = wv_split_s(a, val, " ");
-	if (tokens.len >= 3)
+	const wv_strs names = wv_split_c(a, longhands, ';');
+	const char* shorthand = wv_strndup(a, name, strlen(name));
+	const char* base = wv_strndup(a, baseurl, strlen(baseurl));
+	for (uint32_t i = 0; i < names.len; i++)
 	{
-		add_parsed2(st, a, key, "-width", tokens.p[0], important);
-		add_parsed2(st, a, key, "-style", tokens.p[1], important);
-		add_parsed2(st, a, key, "-color", tokens.p[2], important);
+		const wv_prop id = wv_prop_from_name(names.p[i]);
+		const wv_decl* existing = wv_style_find(st, id);
+		if (existing && existing->important && !important)
+		{
+			continue;
+		}
+		add_id(st, a, id, val, important);
+		wv_decl* d = style_find(st, id);
+		if (d)
+		{
+			d->shorthand = shorthand;
+			d->baseurl = base;
+		}
 	}
-	else if (tokens.len == 2)
+}
+
+static bool starts_length(const char* text)
+{
+	const char* p = text + (text[0] == '-' || text[0] == '+');
+	return isdigit((unsigned char)p[0]) || (p[0] == '.' && isdigit((unsigned char)p[1])) || wv_is_calc(text);
+}
+
+/* "1px solid red", in any order, for the ;-list of sides: what is left out takes its initial value, and a value that
+   is none of the three declares nothing. */
+static void parse_short_border(wv_style* st, dd_arena* a, const char* sides, const char* val, bool important)
+{
+	const char* parts[3] = {"medium", "none", "currentcolor"};
+	static const char* const names[3] = {"-width", "-style", "-color"};
+	const wv_strs tokens = wv_split_s(a, val, " \t\r\n\f");
+	if (tokens.len == 1 && wv_value_in_list(tokens.p[0], "inherit;initial;unset;revert"))
 	{
-		if (isdigit((unsigned char)tokens.p[0][0]) || wv_value_index(val, WV_BORDER_WIDTH_STRINGS, -1) >= 0)
+		parts[0] = parts[1] = parts[2] = tokens.p[0];
+	}
+	else
+	{
+		for (uint32_t i = 0; i < tokens.len; i++)
 		{
-			add_parsed2(st, a, key, "-width", tokens.p[0], important);
-			add_parsed2(st, a, key, "-style", tokens.p[1], important);
+			const char* tok = tokens.p[i];
+			if (wv_value_in_list(tok, WV_BORDER_STYLE_STRINGS))
+			{
+				parts[1] = tok;
+			}
+			else if (starts_length(tok) || wv_value_in_list(tok, WV_BORDER_WIDTH_STRINGS))
+			{
+				parts[0] = tok;
+			}
+			else if (wv_is_color(tok) || wv_ieq(tok, "currentcolor") || wv_find_c(tok, '(', 0) != WV_NPOS)
+			{
+				parts[2] = tok;
+			}
+			else
+			{
+				return;
+			}
 		}
-		else
+	}
+	const wv_strs each = wv_split_c(a, sides, ';');
+	for (uint32_t s = 0; s < each.len; s++)
+	{
+		for (int i = 0; i < 3; i++)
 		{
-			add_parsed2(st, a, key, "-style", tokens.p[0], important);
-			add_parsed2(st, a, key, "-color", tokens.p[1], important);
+			add_parsed2(st, a, each.p[s], names[i], parts[i], important);
 		}
+	}
+}
+
+/* Two values for two properties, or one for both. */
+static void parse_pair(wv_style* st, dd_arena* a, const char* first, const char* second, const char* val,
+                       bool important)
+{
+	const wv_strs t = wv_split_c(a, val, ' ');
+	if (t.len)
+	{
+		add_parsed(st, a, first, t.p[0], important);
+		add_parsed(st, a, second, t.p[t.len > 1 ? 1 : 0], important);
 	}
 }
 
@@ -661,88 +894,121 @@ static void parse_border_style(wv_style* st, dd_arena* a, const char* style, con
 	                 wv_concat(a, "border-bottom-", style), wv_concat(a, "border-left-", style), val, important);
 }
 
+static bool is_gradient(const char* text)
+{
+	return wv_contains(text, "gradient(");
+}
+
+/* The layers, first on top. The colour is the last one's; every image is kept in background-image, and the placing
+   is that of the first layer with a url(), as the engine places one picture. */
 static void parse_short_background(wv_style* st, dd_arena* a, const char* val, const char* baseurl, bool important)
 {
-	add_parsed(st, a, "background-color", "transparent", important);
-	add_parsed(st, a, "background-image", wv_empty, important);
-	add_parsed(st, a, "background-image-baseurl", wv_empty, important);
-	add_parsed(st, a, "background-repeat", "repeat", important);
-	add_parsed(st, a, "background-origin", "padding-box", important);
-	add_parsed(st, a, "background-clip", "border-box", important);
-	add_parsed(st, a, "background-attachment", "scroll", important);
-
-	if (wv_eq(val, "none"))
+	if (wv_value_in_list(val, "inherit;initial;unset;revert"))
 	{
+		const wv_strs names = wv_split_c(a, longhands_of("background"), ';');
+		for (uint32_t i = 0; i < names.len; i++)
+		{
+			add_parsed(st, a, names.p[i], val, important);
+		}
 		return;
 	}
 
-	const wv_strs tokens = wv_split_s(a, val, " ");
-	bool origin_found = false;
-	bool clip_found = false;
-	const char* last_box = wv_empty;
+	const char* color = "transparent";
+	const char* repeat = "repeat";
+	const char* attachment = "scroll";
+	const char* origin = "padding-box";
+	const char* clip = "border-box";
+	const char* position = "0% 0%";
+	const char* size = "auto";
+	bool placed = false;
+	wv_sb images;
+	wv_sb_init(&images, a);
 
-	for (uint32_t i = 0; i < tokens.len; i++)
+	const wv_strs layers = wv_split_c(a, val, ',');
+	for (uint32_t l = 0; l < layers.len; l++)
 	{
-		const char* tok = tokens.p[i];
-		if (wv_is_color(tok))
+		/* The solidus before a size need have no spaces around it. */
+		const wv_strs around = wv_split_c(a, layers.p[l], '/');
+		const char* layer_repeat = "repeat";
+		const char* layer_attachment = "scroll";
+		const char* layer_origin = NULL;
+		const char* layer_clip = NULL;
+		wv_sb at;
+		wv_sb extent;
+		wv_sb_init(&at, a);
+		wv_sb_init(&extent, a);
+		bool has_url = false;
+		for (uint32_t part = 0; part < around.len && part < 2; part++)
 		{
-			add_parsed(st, a, "background-color", tok, important);
-		}
-		else if (wv_starts_cs(tok, "url"))
-		{
-			add_parsed(st, a, "background-image", tok, important);
-			if (baseurl[0])
+			const wv_strs tokens = wv_split_c(a, around.p[part], ' ');
+			for (uint32_t i = 0; i < tokens.len; i++)
 			{
-				add_parsed(st, a, "background-image-baseurl", baseurl, important);
+				const char* tok = tokens.p[i];
+				const bool length = starts_length(tok);
+				if (part == 1 && i < 2 && (length || wv_value_in_list(tok, WV_BACKGROUND_SIZE_STRINGS)))
+				{
+					wv_sb_adds(&extent, extent.len ? " " : wv_empty);
+					wv_sb_adds(&extent, tok);
+				}
+				else if (length || wv_value_in_list(tok, "left;right;top;bottom;center"))
+				{
+					wv_sb_adds(&at, at.len ? " " : wv_empty);
+					wv_sb_adds(&at, tok);
+				}
+				else if (wv_starts(tok, "url(") || is_gradient(tok))
+				{
+					has_url = has_url || !is_gradient(tok);
+					wv_sb_adds(&images, images.len ? ", " : wv_empty);
+					wv_sb_adds(&images, tok);
+				}
+				else if (wv_value_in_list(tok, WV_BACKGROUND_REPEAT_STRINGS))
+				{
+					layer_repeat = tok;
+				}
+				else if (wv_value_in_list(tok, WV_BACKGROUND_ATTACHMENT_STRINGS))
+				{
+					layer_attachment = tok;
+				}
+				else if (wv_value_in_list(tok, WV_BACKGROUND_BOX_STRINGS))
+				{
+					/* One box is both origin and clip. */
+					layer_origin = layer_origin ? layer_origin : tok;
+					layer_clip = tok;
+				}
+				else if (wv_is_color(tok) || wv_ieq(tok, "currentcolor"))
+				{
+					color = tok;
+				}
 			}
 		}
-		else if (wv_value_in_list(tok, WV_BACKGROUND_REPEAT_STRINGS))
+		if (placed || (!has_url && l + 1 < layers.len))
 		{
-			add_parsed(st, a, "background-repeat", tok, important);
+			continue;
 		}
-		else if (wv_value_in_list(tok, WV_BACKGROUND_ATTACHMENT_STRINGS))
-		{
-			add_parsed(st, a, "background-attachment", tok, important);
-		}
-		else if (wv_value_in_list(tok, WV_BACKGROUND_BOX_STRINGS))
-		{
-			if (!origin_found)
-			{
-				add_parsed(st, a, "background-origin", tok, important);
-				origin_found = true;
-				last_box = tok;
-			}
-			else
-			{
-				add_parsed(st, a, "background-clip", tok, important);
-				clip_found = true;
-			}
-		}
-		else if (wv_value_in_list(tok, "left;right;top;bottom;center") || isdigit((unsigned char)tok[0]) ||
-		         tok[0] == '-' || tok[0] == '.' || tok[0] == '+')
-		{
-			wv_decl* e = style_find(st, WV_PROP_BACKGROUND_POSITION);
-			if (e)
-			{
-				e->value = wv_concat3(a, e->value, " ", tok);
-			}
-			else
-			{
-				add_parsed(st, a, "background-position", tok, important);
-			}
-		}
+		placed = has_url;
+		repeat = layer_repeat;
+		attachment = layer_attachment;
+		origin = layer_origin ? layer_origin : origin;
+		clip = layer_clip ? layer_clip : clip;
+		position = at.len ? wv_sb_str(&at) : position;
+		size = extent.len ? wv_sb_str(&extent) : size;
 	}
 
-	/* One <box> given in the shorthand applies to both background-origin and background-clip. */
-	if (origin_found && !clip_found)
-	{
-		add_parsed(st, a, "background-clip", last_box, important);
-	}
+	const char* image = wv_sb_str(&images);
+	add_parsed(st, a, "background-color", color, important);
+	add_parsed(st, a, "background-image", image, important);
+	add_parsed(st, a, "background-image-baseurl", image[0] ? baseurl : wv_empty, important);
+	add_parsed(st, a, "background-repeat", repeat, important);
+	add_parsed(st, a, "background-origin", origin, important);
+	add_parsed(st, a, "background-clip", clip, important);
+	add_parsed(st, a, "background-attachment", attachment, important);
+	add_parsed(st, a, "background-position", position, important);
+	add_parsed(st, a, "background-size", size, important);
 }
 
 static void parse_short_font(wv_style* st, dd_arena* a, const char* val, bool important)
 {
-	if (wv_eq(val, "inherit") || wv_eq(val, "initial") || wv_eq(val, "unset"))
+	if (wv_value_in_list(val, "inherit;initial;unset;revert"))
 	{
 		add_parsed(st, a, "font-style", val, important);
 		add_parsed(st, a, "font-variant", val, important);
@@ -759,30 +1025,43 @@ static void parse_short_font(wv_style* st, dd_arena* a, const char* val, bool im
 	add_parsed(st, a, "font-size", "medium", important);
 	add_parsed(st, a, "line-height", "normal", important);
 
-	const wv_strs tokens = wv_split_s(a, val, " ");
-	bool is_family = false;
+	/* "italic bold 16px / 1.5 family": the style words, the size and its line height, then the family. */
+	const wv_strs tokens = wv_split_c(a, val, ' ');
+	bool sized = false;
+	bool wants_line_height = false;
 	wv_sb font_family;
 	wv_sb_init(&font_family, a);
 
 	for (uint32_t i = 0; i < tokens.len; i++)
 	{
 		const char* tok = tokens.p[i];
-		const int idx = wv_value_index(tok, WV_FONT_STYLE_STRINGS, -1);
-		if (is_family)
+		if (sized)
 		{
+			if (wants_line_height || (!font_family.len && tok[0] == '/'))
+			{
+				tok += tok[0] == '/';
+				wants_line_height = !tok[0];
+				if (tok[0])
+				{
+					add_parsed(st, a, "line-height", tok, important);
+				}
+				continue;
+			}
+			wv_sb_adds(&font_family, font_family.len ? " " : wv_empty);
 			wv_sb_adds(&font_family, tok);
+			continue;
 		}
-		else if (idx == 0)
+		float weight = 0.0f;
+		if (wv_ieq(tok, "normal"))
 		{
-			add_parsed(st, a, "font-weight", tok, important);
-			add_parsed(st, a, "font-variant", tok, important);
+			continue;
+		}
+		if (wv_ieq(tok, "italic") || wv_starts(tok, "oblique"))
+		{
 			add_parsed(st, a, "font-style", tok, important);
 		}
-		else if (idx > 0)
-		{
-			add_parsed(st, a, "font-style", tok, important);
-		}
-		else if (wv_value_in_list(tok, WV_FONT_WEIGHT_STRINGS))
+		else if (wv_value_in_list(tok, "bold;bolder;lighter") ||
+		         (wv_css_parse_number(tok, strlen(tok), &weight) && weight >= 1.0f && weight <= 1000.0f))
 		{
 			add_parsed(st, a, "font-weight", tok, important);
 		}
@@ -790,26 +1069,26 @@ static void parse_short_font(wv_style* st, dd_arena* a, const char* val, bool im
 		{
 			add_parsed(st, a, "font-variant", tok, important);
 		}
-		else if (isdigit((unsigned char)tok[0]))
-		{
-			const wv_strs szlh = wv_split_c(a, tok, '/');
-			if (szlh.len >= 1)
-			{
-				add_parsed(st, a, "font-size", szlh.p[0], important);
-			}
-			if (szlh.len >= 2)
-			{
-				add_parsed(st, a, "line-height", szlh.p[1], important);
-			}
-		}
 		else
 		{
-			is_family = true;
-			wv_sb_adds(&font_family, tok);
+			const wv_strs parts = wv_split_c(a, tok, '/');
+			sized = parts.len && (starts_length(parts.p[0]) || wv_value_in_list(parts.p[0], WV_FONT_SIZE_STRINGS));
+			if (sized)
+			{
+				add_parsed(st, a, "font-size", parts.p[0], important);
+				if (parts.len > 1)
+				{
+					add_parsed(st, a, "line-height", parts.p[1], important);
+				}
+				wants_line_height = parts.len == 1 && tok[strlen(tok) - 1] == '/';
+			}
 		}
 	}
 
-	add_parsed(st, a, "font-family", wv_sb_str(&font_family), important);
+	if (font_family.len)
+	{
+		add_parsed(st, a, "font-family", wv_sb_str(&font_family), important);
+	}
 }
 
 static void parse_grid_template(wv_style* st, dd_arena* a, const char* val, bool important)
@@ -935,6 +1214,22 @@ void wv_style_add_property(wv_style* st, dd_arena* a, const char* name, const ch
 	{
 		baseurl = wv_empty;
 	}
+	name = physical_name(name);
+	if (strstr(val, "var("))
+	{
+		const char* longhands = longhands_of(name);
+		if (longhands)
+		{
+			add_pending(st, a, name, longhands, val, baseurl, important);
+			return;
+		}
+	}
+	/* A colour the engine cannot read is no declaration, so one it can read, declared before it, applies. */
+	else if ((wv_eq(name, "color") || wv_eq(name, "background-color")) && !wv_is_color(val) &&
+	         !wv_value_in_list(val, "currentcolor;inherit;initial;unset;revert;revert-layer"))
+	{
+		return;
+	}
 
 	if (wv_eq(name, "background-image"))
 	{
@@ -955,18 +1250,43 @@ void wv_style_add_property(wv_style* st, dd_arena* a, const char* name, const ch
 	}
 	else if (wv_eq(name, "border"))
 	{
-		const wv_strs tokens = wv_split_s(a, val, " ");
-		for (uint32_t i = 0; i < tokens.len; i++)
-		{
-			const char* tok = tokens.p[i];
-			const char* what = wv_value_index(tok, WV_BORDER_STYLE_STRINGS, -1) >= 0 ? "-style"
-			                   : wv_is_color(tok)                                    ? "-color"
-			                                                                         : "-width";
-			wv_style_add_property(st, a, wv_concat(a, "border-left", what), tok, baseurl, important);
-			wv_style_add_property(st, a, wv_concat(a, "border-right", what), tok, baseurl, important);
-			wv_style_add_property(st, a, wv_concat(a, "border-top", what), tok, baseurl, important);
-			wv_style_add_property(st, a, wv_concat(a, "border-bottom", what), tok, baseurl, important);
-		}
+		parse_short_border(st, a, "border-top;border-right;border-bottom;border-left", val, important);
+	}
+	else if (wv_eq(name, "border-inline"))
+	{
+		parse_short_border(st, a, "border-left;border-right", val, important);
+	}
+	else if (wv_eq(name, "border-block"))
+	{
+		parse_short_border(st, a, "border-top;border-bottom", val, important);
+	}
+	else if (wv_eq(name, "inset"))
+	{
+		parse_four_sides(st, a, "top", "right", "bottom", "left", val, important);
+	}
+	else if (wv_eq(name, "inset-inline"))
+	{
+		parse_pair(st, a, "left", "right", val, important);
+	}
+	else if (wv_eq(name, "inset-block"))
+	{
+		parse_pair(st, a, "top", "bottom", val, important);
+	}
+	else if (wv_eq(name, "margin-inline") || wv_eq(name, "padding-inline"))
+	{
+		const char* box = name[0] == 'm' ? "margin" : "padding";
+		parse_pair(st, a, wv_concat(a, box, "-left"), wv_concat(a, box, "-right"), val, important);
+	}
+	else if (wv_eq(name, "margin-block") || wv_eq(name, "padding-block"))
+	{
+		const char* box = name[0] == 'm' ? "margin" : "padding";
+		parse_pair(st, a, wv_concat(a, box, "-top"), wv_concat(a, box, "-bottom"), val, important);
+	}
+	/* "align justify"; what the engine does not lay out is dropped. */
+	else if (wv_eq(name, "place-items") || wv_eq(name, "place-self") || wv_eq(name, "place-content"))
+	{
+		const char* what = name + 5;
+		parse_pair(st, a, wv_concat(a, "align", what), wv_concat(a, "justify", what), val, important);
 	}
 	else if (wv_eq(name, "border-bottom-left-radius") || wv_eq(name, "border-bottom-right-radius") ||
 	         wv_eq(name, "border-top-right-radius") || wv_eq(name, "border-top-left-radius"))
@@ -1034,13 +1354,25 @@ void wv_style_add_property(wv_style* st, dd_arena* a, const char* name, const ch
 	{
 		parse_short_background(st, a, val, baseurl, important);
 	}
-	/* Masks are not drawn. An icon drawn as a mask is its background colour cut to the mask's shape, so the element
-	   keeps a note that it has one and paints no background, rather than a solid block of colour. */
-	else if (wv_eq(name, "mask-image") || wv_eq(name, "-webkit-mask-image") || wv_eq(name, "mask") ||
-	         wv_eq(name, "-webkit-mask"))
+	/* A mask is drawn as its image tinted with the background's colour, which is how icons use one. */
+	else if (wv_eq(name, "mask"))
 	{
-		const bool masked = wv_contains(val, "url(") || wv_contains(val, "gradient(");
-		add_id(st, a, WV_PROP_POTATO_MASK, masked ? "1" : "0", important);
+		wv_style layer = {0};
+		parse_short_background(&layer, a, val, baseurl, important);
+		static const char* const parts[][2] = {{"-potato-mask-image", "background-image"},
+		                                       {"-potato-mask-baseurl", "background-image-baseurl"},
+		                                       {"-potato-mask-position", "background-position"},
+		                                       {"-potato-mask-repeat", "background-repeat"},
+		                                       {"-potato-mask-size", "background-size"}};
+		for (size_t i = 0; i < sizeof parts / sizeof parts[0]; i++)
+		{
+			add_parsed(st, a, parts[i][0], wv_style_get(&layer, wv_prop_from_name(parts[i][1])), important);
+		}
+	}
+	else if (wv_eq(name, "mask-image"))
+	{
+		add_parsed(st, a, "-potato-mask-image", val, important);
+		add_parsed(st, a, "-potato-mask-baseurl", baseurl, important);
 	}
 	else if (wv_eq(name, "margin") || wv_eq(name, "padding"))
 	{
@@ -1116,20 +1448,14 @@ void wv_style_add_property(wv_style* st, dd_arena* a, const char* name, const ch
 			}
 		}
 	}
-	/* gap sets both, and is kept whole for flex layout. */
 	else if (wv_eq(name, "gap") || wv_eq(name, "grid-gap"))
 	{
 		const wv_strs tokens = wv_split_c(a, val, ' ');
 		if (tokens.len)
 		{
-			add_parsed(st, a, "gap", tokens.p[0], important);
 			add_parsed(st, a, "row-gap", tokens.p[0], important);
 			add_parsed(st, a, "column-gap", tokens.len > 1 ? tokens.p[1] : tokens.p[0], important);
 		}
-	}
-	else if (wv_eq(name, "grid-row-gap") || wv_eq(name, "grid-column-gap"))
-	{
-		add_parsed(st, a, name + 5, val, important);
 	}
 	/* "a / b" for a row or column; a lone name stands for both edges of the area it names. */
 	else if (wv_eq(name, "grid-row") || wv_eq(name, "grid-column"))
@@ -1440,13 +1766,34 @@ typedef struct media_reader
 	dd_arena* a;
 	view text;
 	size_t pos;
+	/* How many brackets enclose the text, counting to MAX_CONDITION_DEPTH. */
+	int depth;
 	bool failed;
 } media_reader;
 
+/* The deepest brackets a media or supports condition may nest: the readers recurse, so this bounds their stack. */
+enum
+{
+	MAX_CONDITION_DEPTH = 32
+};
+
 static media_reader reader_of(dd_arena* a, view text)
 {
-	media_reader r = {a, text, 0, false};
+	media_reader r = {a, text, 0, 0, false};
 	return r;
+}
+
+/* Reads content, which brackets enclose in what r reads. Fails r when they nest too deep. */
+static media_reader nested_reader(media_reader* r, view content)
+{
+	media_reader nested = reader_of(r->a, content);
+	nested.depth = r->depth + 1;
+	if (nested.depth > MAX_CONDITION_DEPTH)
+	{
+		nested.failed = true;
+		r->failed = true;
+	}
+	return nested;
 }
 
 static void skip_space(media_reader* r)
@@ -1707,7 +2054,11 @@ static wv_media_condition reader_in_parens(media_reader* r)
 		return empty_condition();
 	}
 	const view content = trim_media(inner);
-	media_reader nested = reader_of(r->a, content);
+	media_reader nested = nested_reader(r, content);
+	if (nested.failed)
+	{
+		return empty_condition();
+	}
 	if ((content.n && content.p[0] == '(') || view_is(peek_word(&nested), "not"))
 	{
 		wv_media_condition result = reader_condition(&nested);
@@ -2314,7 +2665,44 @@ static size_t find_last_combinator(const char* text)
 	return found;
 }
 
-bool wv_selector_parse(wv_selector* s, dd_arena* a, const char* text)
+/* Parsing, weighing and matching a selector all recurse, once a compound and once a nested pseudo-class; no real one
+   comes near these. */
+enum
+{
+	MAX_SELECTOR_COMPOUNDS = 64,
+	MAX_SELECTOR_NESTING = 16
+};
+
+static bool selector_within_limits(const char* text)
+{
+	int depth = 0;
+	int compounds = 1;
+	bool in_combinator = false;
+	for (size_t i = 0; text[i]; ++i)
+	{
+		const char c = text[i];
+		if (c == '(' || c == '[')
+		{
+			if (++depth > MAX_SELECTOR_NESTING)
+			{
+				return false;
+			}
+		}
+		else if ((c == ')' || c == ']') && depth)
+		{
+			--depth;
+		}
+		const bool combinator = !depth && (c == ' ' || c == '\t' || c == '>' || c == '+' || c == '~');
+		if (combinator && !in_combinator && ++compounds > MAX_SELECTOR_COMPOUNDS)
+		{
+			return false;
+		}
+		in_combinator = combinator;
+	}
+	return true;
+}
+
+static bool parse_complex_selector(wv_selector* s, dd_arena* a, const char* text)
 {
 	if (!text[0])
 	{
@@ -2358,12 +2746,17 @@ bool wv_selector_parse(wv_selector* s, dd_arena* a, const char* text)
 	if (left)
 	{
 		s->left = dd_arena_alloc(a, sizeof *s->left, _Alignof(wv_selector));
-		if (!s->left || !wv_selector_parse(s->left, a, wv_trim_lower_n(a, text, left)))
+		if (!s->left || !parse_complex_selector(s->left, a, wv_trim_lower_n(a, text, left)))
 		{
 			return false;
 		}
 	}
 	return true;
+}
+
+bool wv_selector_parse(wv_selector* s, dd_arena* a, const char* text)
+{
+	return selector_within_limits(text) && parse_complex_selector(s, a, text);
 }
 
 /* The words of s between spaces, each trimmed, as split_string reads them. */
@@ -2576,6 +2969,122 @@ static size_t url_close(const char* text, size_t open)
 	return WV_NPOS;
 }
 
+/* The last character of the token at text[at], for a scan that looks for punctuation: a string, an escape and an
+   unquoted url(...) are each one token, whatever they hold. A string ends at its quote or, unclosed, at the line's
+   end; anything else is its own token. */
+static size_t token_last(const char* text, size_t at)
+{
+	const char c = text[at];
+	if (c == '\\')
+	{
+		return text[at + 1] ? at + 1 : at;
+	}
+	if (c == '"' || c == '\'')
+	{
+		size_t i = at + 1;
+		for (; text[i]; i++)
+		{
+			if (text[i] == '\\' && text[i + 1])
+			{
+				i++;
+			}
+			else if (text[i] == c || text[i] == '\n')
+			{
+				return i;
+			}
+		}
+		return i - 1;
+	}
+	if (c == '(' && at >= 3 && wv_ascii_lower((unsigned char)text[at - 3]) == 'u' &&
+	    wv_ascii_lower((unsigned char)text[at - 2]) == 'r' && wv_ascii_lower((unsigned char)text[at - 1]) == 'l')
+	{
+		size_t i = at + 1;
+		while (wv_is_space(text[i]))
+		{
+			i++;
+		}
+		if (text[i] == '"' || text[i] == '\'')
+		{
+			return at;
+		}
+		for (; text[i]; i++)
+		{
+			if (text[i] == '\\' && text[i + 1])
+			{
+				i++;
+			}
+			else if (text[i] == ')')
+			{
+				return i;
+			}
+		}
+		return i - 1;
+	}
+	return at;
+}
+
+/* The '}' that closes a declaration block whose text starts at from; WV_NPOS when none does. */
+static size_t declarations_close(const char* text, size_t from)
+{
+	for (size_t i = from; text[i]; i++)
+	{
+		if (text[i] == '}')
+		{
+			return i;
+		}
+		i = token_last(text, i);
+	}
+	return WV_NPOS;
+}
+
+/* The '}' that closes the block opening at text[open]; WV_NPOS when none does. */
+static size_t block_close(const char* text, size_t open)
+{
+	int depth = 0;
+	for (size_t i = open; text[i]; i++)
+	{
+		if (text[i] == '{')
+		{
+			depth++;
+		}
+		else if (text[i] == '}' && --depth == 0)
+		{
+			return i;
+		}
+		i = token_last(text, i);
+	}
+	return WV_NPOS;
+}
+
+/* css without its comments, each of which runs to its "*" "/" or to the end. */
+static const char* strip_comments(dd_arena* a, const char* css)
+{
+	if (!strstr(css, "/*"))
+	{
+		return css;
+	}
+	wv_sb b;
+	wv_sb_init(&b, a);
+	size_t from = 0;
+	size_t i = 0;
+	while (css[i])
+	{
+		if (css[i] == '/' && css[i + 1] == '*')
+		{
+			wv_sb_add(&b, css + from, i - from);
+			const char* end = strstr(css + i + 2, "*/");
+			i = end ? (size_t)(end - css) + 2 : i + strlen(css + i);
+			from = i;
+		}
+		else
+		{
+			i = token_last(css, i) + 1;
+		}
+	}
+	wv_sb_add(&b, css + from, i - from);
+	return wv_sb_str(&b);
+}
+
 /* The address in url(...): its quoted string, or its text without the spaces around it, escapes as written. Empty
    when the bracket or the string does not close. */
 const char* wv_css_parse_url(dd_arena* a, const char* str)
@@ -2628,7 +3137,11 @@ static bool supports_term(media_reader* r)
 			return false;
 		}
 		const view content = trim_media(inner);
-		media_reader nested = reader_of(r->a, content);
+		media_reader nested = nested_reader(r, content);
+		if (nested.failed)
+		{
+			return false;
+		}
 		const view first = peek_word(&nested);
 		if ((content.n && content.p[0] == '(') || view_is(first, "not") || view_is(first, "selector") ||
 		    view_is(first, "font-tech") || view_is(first, "font-format"))
@@ -2731,7 +3244,7 @@ static size_t atrule_end(const char* text, size_t pos)
 			return i;
 		}
 	}
-	return brace != WV_NPOS ? wv_find_close_bracket(text, brace, '{', '}') : WV_NPOS;
+	return brace != WV_NPOS ? block_close(text, brace) : WV_NPOS;
 }
 
 /* An @import's address, a quoted string or url(...), or empty; query takes what follows it: the media it applies in. */
@@ -2751,7 +3264,24 @@ static const char* import_url(dd_arena* a, const char* target, const char** quer
 	return url;
 }
 
+/* The deepest at-rules nest: each level of their blocks recurses, and copies the text it holds. */
+enum
+{
+	MAX_ATRULE_DEPTH = 32
+};
+
 static void parse_rules(wv_css* css, wv_document* doc, const char* str, const char* baseurl, wv_media_list* media);
+
+static void parse_nested_rules(wv_css* css, wv_document* doc, const char* str, const char* baseurl,
+                               wv_media_list* media)
+{
+	if (css->parsing_depth < MAX_ATRULE_DEPTH)
+	{
+		css->parsing_depth++;
+		parse_rules(css, doc, str, baseurl, media);
+		css->parsing_depth--;
+	}
+}
 
 static void parse_atrule(wv_css* css, wv_document* doc, const char* text, const char* baseurl, wv_media_list* media)
 {
@@ -2794,7 +3324,7 @@ static void parse_atrule(wv_css* css, wv_document* doc, const char* text, const 
 			const char* media_type = wv_trim_n(a, text + 6, b1 - 6);
 			/* A rule nested in another @media applies where both match. */
 			wv_media_list* new_media = wv_media_list_parse(a, media_type, media);
-			parse_rules(css, doc, atrule_block(a, text, b1), baseurl, new_media);
+			parse_nested_rules(css, doc, atrule_block(a, text, b1), baseurl, new_media);
 		}
 	}
 	else if (wv_starts_cs(text, "@supports"))
@@ -2804,7 +3334,7 @@ static void parse_atrule(wv_css* css, wv_document* doc, const char* text, const 
 		const size_t b1 = wv_find_c(text, '{', 0);
 		if (b1 != WV_NPOS && b1 >= 9 && wv_css_supports(a, wv_substr(a, text, 9, b1 - 9)))
 		{
-			parse_rules(css, doc, atrule_block(a, text, b1), baseurl, media);
+			parse_nested_rules(css, doc, atrule_block(a, text, b1), baseurl, media);
 		}
 	}
 }
@@ -2828,23 +3358,7 @@ static void parse_rules(wv_css* css, wv_document* doc, const char* str, const ch
 		baseurl = wv_empty;
 	}
 
-	/* Comments go first: each runs to its "*" "/", or to the end. */
-	const char* text = str;
-	if (strstr(str, "/*"))
-	{
-		wv_sb b;
-		wv_sb_init(&b, a);
-		const char* p = str;
-		const char* c_start;
-		while ((c_start = strstr(p, "/*")) != NULL)
-		{
-			wv_sb_add(&b, p, (size_t)(c_start - p));
-			const char* c_end = strstr(c_start + 2, "*/");
-			p = c_end ? c_end + 2 : c_start + strlen(c_start);
-		}
-		wv_sb_adds(&b, p);
-		text = wv_sb_str(&b);
-	}
+	const char* text = strip_comments(a, str);
 
 	static const char spaces[] = " \n\r\t";
 	size_t pos = wv_find_first_not_of(text, spaces, 0);
@@ -2867,7 +3381,11 @@ static void parse_rules(wv_css* css, wv_document* doc, const char* str, const ch
 		}
 
 		const size_t style_start = wv_find_c(text, '{', pos);
-		const size_t style_end = wv_find_c(text, '}', pos);
+		size_t style_end = wv_find_c(text, '}', pos);
+		if (style_start != WV_NPOS && style_end != WV_NPOS && style_end > style_start)
+		{
+			style_end = declarations_close(text, style_start + 1);
+		}
 		if (style_start == WV_NPOS || style_end == WV_NPOS)
 		{
 			break;
@@ -3058,236 +3576,4 @@ void wv_css_sort(wv_css* css, dd_arena* a)
 		ancestor_hashes(sel, a);
 		bucket_selector(css, a, sel);
 	}
-}
-
-/* ---- Painting ---------------------------------------------------------------------------------------------- */
-
-wv_size wv_image_size(const wv_image* img)
-{
-	const wv_host* h = wv_current_host();
-	if (img && h && h->image_size)
-	{
-		return h->image_size(h->ctx, img);
-	}
-	wv_size none = {0, 0};
-	return none;
-}
-
-static wv_pos pos_of(int x, int y, int width, int height)
-{
-	wv_pos p = {x, y, width, height};
-	return p;
-}
-
-static void apply_clip(wv_renderer* r)
-{
-	if (r->clips.len)
-	{
-		r->dc->push_clip(r->dc->ctx, WV_BACK(&r->clips));
-		++r->clip_depth;
-	}
-}
-
-static void release_clip(wv_renderer* r)
-{
-	if (r->clip_depth > 0)
-	{
-		r->dc->pop_clip(r->dc->ctx);
-		--r->clip_depth;
-	}
-}
-
-/* Corners are cascaded and measured but not yet painted rounded. */
-static void fill_rect(wv_renderer* r, wv_pos pos, wv_color color)
-{
-	r->dc->fill_rect(r->dc->ctx, pos, color);
-}
-
-void wv_renderer_fill_rect(wv_renderer* r, wv_pos pos, wv_color color)
-{
-	apply_clip(r);
-	fill_rect(r, pos, color);
-	release_clip(r);
-}
-
-void wv_renderer_draw_image(wv_renderer* r, const wv_image* img, wv_pos pos)
-{
-	if (img && pos.width > 0 && pos.height > 0)
-	{
-		r->dc->draw_image(r->dc->ctx, img, pos);
-	}
-}
-
-void wv_renderer_draw_text(wv_renderer* r, const char* text, size_t len, wv_font font, wv_color color, wv_pos pos)
-{
-	apply_clip(r);
-	r->dc->draw_text(r->dc->ctx, wv_pos_left(pos), wv_pos_top(pos), dd_string_make((const uint8_t*)text, len), font,
-	                 color);
-	release_clip(r);
-}
-
-void wv_renderer_draw_marker(wv_renderer* r, const wv_list_marker* marker)
-{
-	apply_clip(r);
-	/* The element already sized the marker box to the bullet. */
-	const wv_pos p = marker->pos;
-	switch (marker->marker_type)
-	{
-	case WV_LIST_STYLE_TYPE_CIRCLE: r->dc->draw_ellipse(r->dc->ctx, p, marker->color, 1); break;
-	case WV_LIST_STYLE_TYPE_DISC: r->dc->fill_ellipse(r->dc->ctx, p, marker->color); break;
-	case WV_LIST_STYLE_TYPE_SQUARE: fill_rect(r, p, marker->color); break;
-	case WV_LIST_STYLE_TYPE_NONE:
-	case WV_LIST_STYLE_TYPE_ARMENIAN:
-	case WV_LIST_STYLE_TYPE_CJK_IDEOGRAPHIC:
-	case WV_LIST_STYLE_TYPE_DECIMAL:
-	case WV_LIST_STYLE_TYPE_DECIMAL_LEADING_ZERO:
-	case WV_LIST_STYLE_TYPE_GEORGIAN:
-	case WV_LIST_STYLE_TYPE_HEBREW:
-	case WV_LIST_STYLE_TYPE_HIRAGANA:
-	case WV_LIST_STYLE_TYPE_HIRAGANA_IROHA:
-	case WV_LIST_STYLE_TYPE_KATAKANA:
-	case WV_LIST_STYLE_TYPE_KATAKANA_IROHA:
-	case WV_LIST_STYLE_TYPE_LOWER_ALPHA:
-	case WV_LIST_STYLE_TYPE_LOWER_GREEK:
-	case WV_LIST_STYLE_TYPE_LOWER_LATIN:
-	case WV_LIST_STYLE_TYPE_LOWER_ROMAN:
-	case WV_LIST_STYLE_TYPE_UPPER_ALPHA:
-	case WV_LIST_STYLE_TYPE_UPPER_LATIN:
-	case WV_LIST_STYLE_TYPE_UPPER_ROMAN:
-		if (marker->text && marker->text[0])
-		{
-			r->dc->draw_text(r->dc->ctx, p.x, p.y, wv_s(marker->text), marker->font, marker->color);
-		}
-		break;
-	}
-	release_clip(r);
-}
-
-/* Tiles drawn for one background at most: a tiny image repeated over a huge box would otherwise make millions of
-   draws. */
-enum
-{
-	WV_MAX_BACKGROUND_TILES = 1 << 16
-};
-
-/* The first tile edge at or before lo, on the grid of tiles of size step through origin. */
-static int64_t tile_start(int64_t origin, int64_t step, int64_t lo)
-{
-	int64_t k = (lo - origin) / step;
-	if (origin + k * step > lo)
-	{
-		--k;
-	}
-	return origin + k * step;
-}
-
-/* The image at its painted size, at (bg->position_x, bg->position_y) and repeated as bg->repeat asks, across area
-   and no further: area is already clipped to. */
-static void draw_img_bg(wv_renderer* r, const wv_background_paint* bg, wv_pos area)
-{
-	const int w = bg->image_size.width;
-	const int h = bg->image_size.height;
-	if (w <= 0 || h <= 0 || area.width <= 0 || area.height <= 0)
-	{
-		return;
-	}
-	const bool repeat_x = bg->repeat == WV_BACKGROUND_REPEAT_REPEAT_X || bg->repeat == WV_BACKGROUND_REPEAT_REPEAT;
-	const bool repeat_y = bg->repeat == WV_BACKGROUND_REPEAT_REPEAT_Y || bg->repeat == WV_BACKGROUND_REPEAT_REPEAT;
-	const int64_t left = repeat_x ? tile_start(bg->position_x, w, area.x) : bg->position_x;
-	const int64_t top = repeat_y ? tile_start(bg->position_y, h, area.y) : bg->position_y;
-	const int64_t right = repeat_x ? (int64_t)area.x + area.width : left + 1;
-	const int64_t bottom = repeat_y ? (int64_t)area.y + area.height : top + 1;
-	const wv_device* dc = r->dc;
-	int32_t drawn = 0;
-	for (int64_t y = top; y < bottom; y += h)
-	{
-		for (int64_t x = left; x < right; x += w)
-		{
-			if (drawn++ == WV_MAX_BACKGROUND_TILES)
-			{
-				return;
-			}
-			dc->draw_image(dc->ctx, bg->image, pos_of((int)x, (int)y, w, h));
-		}
-	}
-}
-
-void wv_renderer_draw_background(wv_renderer* r, const wv_background_paint* bg)
-{
-	apply_clip(r);
-	/* The root's background is the canvas's, unclipped; any other is clipped to its background-clip box. */
-	const wv_pos paint_box = bg->is_root ? bg->border_box : bg->clip_box;
-	if (bg->color.alpha > 0)
-	{
-		wv_renderer_fill_rect(r, paint_box, bg->color);
-	}
-	if (bg->image)
-	{
-		/* Tiles are needed only where they can be seen. */
-		wv_pos area = paint_box;
-		if (r->visible != NULL)
-		{
-			const int64_t x0 = area.x > r->visible->x ? area.x : r->visible->x;
-			const int64_t y0 = area.y > r->visible->y ? area.y : r->visible->y;
-			const int64_t x1 = wv_min(wv_pos_right(area), wv_pos_right(*r->visible));
-			const int64_t y1 = wv_min(wv_pos_bottom(area), wv_pos_bottom(*r->visible));
-			area = pos_of((int)x0, (int)y0, x1 > x0 ? (int)(x1 - x0) : 0, y1 > y0 ? (int)(y1 - y0) : 0);
-		}
-		const wv_device* dc = r->dc;
-		dc->push_clip(dc->ctx, paint_box);
-		draw_img_bg(r, bg, area);
-		dc->pop_clip(dc->ctx);
-	}
-	release_clip(r);
-}
-
-void wv_renderer_set_clip(wv_renderer* r, wv_pos pos, bool valid_x, bool valid_y)
-{
-	wv_pos clip = pos;
-	if (!valid_x)
-	{
-		clip.x = r->client_pos.x;
-		clip.width = r->client_pos.width;
-	}
-	if (!valid_y)
-	{
-		clip.y = r->client_pos.y;
-		clip.height = r->client_pos.height;
-	}
-	WV_PUSH(r->arena, &r->clips, clip);
-}
-
-void wv_renderer_del_clip(wv_renderer* r)
-{
-	if (r->clips.len)
-	{
-		r->clips.len--;
-	}
-}
-
-void wv_renderer_draw_borders(wv_renderer* r, const wv_borders* borders, wv_pos pos, bool root)
-{
-	(void)root;
-	apply_clip(r);
-	if (wv_length_val(&borders->left.width) != 0 && borders->left.style > WV_BORDER_STYLE_HIDDEN)
-	{
-		const int w = wv_round_f(wv_length_val(&borders->left.width));
-		fill_rect(r, pos_of(wv_pos_left(pos), wv_pos_top(pos), w, pos.height), borders->left.color);
-	}
-	if (wv_length_val(&borders->right.width) != 0 && borders->right.style > WV_BORDER_STYLE_HIDDEN)
-	{
-		const int w = wv_round_f(wv_length_val(&borders->right.width));
-		fill_rect(r, pos_of(wv_pos_right(pos) - w, wv_pos_top(pos), w, pos.height), borders->right.color);
-	}
-	if (wv_length_val(&borders->top.width) != 0 && borders->top.style > WV_BORDER_STYLE_HIDDEN)
-	{
-		const int h = wv_round_f(wv_length_val(&borders->top.width));
-		fill_rect(r, pos_of(wv_pos_left(pos), wv_pos_top(pos), pos.width, h), borders->top.color);
-	}
-	if (wv_length_val(&borders->bottom.width) != 0 && borders->bottom.style > WV_BORDER_STYLE_HIDDEN)
-	{
-		const int h = wv_round_f(wv_length_val(&borders->bottom.width));
-		fill_rect(r, pos_of(wv_pos_left(pos), wv_pos_bottom(pos) - h, pos.width, h), borders->bottom.color);
-	}
-	release_clip(r);
 }

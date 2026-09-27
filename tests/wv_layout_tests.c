@@ -174,31 +174,36 @@ static void layout_repeated_render_is_stable(dd_test* t)
 	wv_set_host(prev);
 }
 
+/* The pages of captured sites have drawn form controls since, sized as they are drawn, which made these three taller
+   by 11, 18 and 14 pixels. */
 static void layout_wikipedia_main_page(dd_test* t)
 {
-	check_fixture_layout(t, "wikipedia-main-page.html", 1902, 13936);
+	check_fixture_layout(t, "wikipedia-main-page.html", 1902, 13947);
 }
 
 static void layout_wikipedia_web_browser(dd_test* t)
 {
-	check_fixture_layout(t, "wikipedia-web-browser.html", 1902, 14360);
+	check_fixture_layout(t, "wikipedia-web-browser.html", 1902, 14378);
 }
 
 static void layout_wikipedia_comparison_table(dd_test* t)
 {
-	check_fixture_layout(t, "wikipedia-comparison-of-web-browsers.html", 1902, 33133);
+	check_fixture_layout(t, "wikipedia-comparison-of-web-browsers.html", 1902, 33147);
 }
 
+/* Its story grids take their gaps, spans and content's widths as written, which made it 506 pixels taller; Edge, without
+   scripts, has it taller still. */
 static void layout_bbc_news(dd_test* t)
 {
-	check_fixture_layout(t, "bbc-news.html", 1902, 4655);
+	check_fixture_layout(t, "bbc-news.html", 1902, 5161);
 }
 
 /* The header's logo is a flex box of height: 100% in an auto-height row, so the percentage is auto: it takes its
-   content's height, 50 pixels with its padding, where it collapsed before. The page is 8 pixels taller for it. */
+   content's height, 50 pixels with its padding, where it collapsed before. The page is 8 pixels taller for it, and 31 shorter
+   since flex items took their automatic minimum widths and wrapped less. */
 static void layout_wikipedia_potato_styled(dd_test* t)
 {
-	check_fixture_layout(t, "wikipedia-potato.html", 1902, 21305);
+	check_fixture_layout(t, "wikipedia-potato.html", 1902, 21274);
 }
 
 static void layout_wikipedia_alan_turing_styled(dd_test* t)
@@ -434,13 +439,16 @@ static void layout_caption_outside_table(dd_test* t)
 	wv_set_host(prev);
 }
 
-static void run_hover_change(dd_test* t, const char* change, int* out_laid, int* out_reused, int* out_pad)
+static void run_hover_change(dd_test* t, const char* base, const char* change, int* out_laid, int* out_reused,
+                             int* out_pad)
 {
 	dd_arena a;
 	dd_arena_init_growable(&a, t->alloc, 0);
 	wv_sb html;
 	wv_sb_init(&html, &a);
-	wv_sb_adds(&html, "<html><head><style>.card{display:inline-block;width:120px}#t:hover{");
+	wv_sb_adds(&html, "<html><head><style>.card{display:inline-block;width:120px}#t{");
+	wv_sb_adds(&html, base);
+	wv_sb_adds(&html, "}#t:hover{");
 	wv_sb_adds(&html, change);
 	wv_sb_adds(&html, "}</style></head><body><div id='t'>Hover here</div>");
 	for (int i = 0; i < 30; i++)
@@ -474,7 +482,7 @@ static void layout_restyle_lays_out_changed_only(dd_test* t)
 	int laid = 0;
 	int reused = 0;
 	int pad = 0;
-	run_hover_change(t, "padding-left:30px", &laid, &reused, &pad);
+	run_hover_change(t, "", "padding-left:30px", &laid, &reused, &pad);
 	DD_EXPECT_EQ_I64(t, 30, (int64_t)pad);
 	DD_EXPECT(t, laid <= 3);
 	DD_EXPECT_EQ_I64(t, 30, (int64_t)reused);
@@ -482,7 +490,11 @@ static void layout_restyle_lays_out_changed_only(dd_test* t)
 	int color_laid = 0;
 	int color_reused = 0;
 	int color_pad = 0;
-	run_hover_change(t, "color:#f00", &color_laid, &color_reused, &color_pad);
+	run_hover_change(t, "", "color:#f00", &color_laid, &color_reused, &color_pad);
+	DD_EXPECT_EQ_I64(t, 0, (int64_t)color_laid);
+
+	/* Bare text in a flex container is in a box of its own, which takes the new colour without being made again. */
+	run_hover_change(t, "display:flex", "color:#f00", &color_laid, &color_reused, &color_pad);
 	DD_EXPECT_EQ_I64(t, 0, (int64_t)color_laid);
 	wv_set_host(prev);
 }
@@ -1009,8 +1021,8 @@ static void style_supports_applies_known(dd_test* t)
 							   "@supports not selector(:focus-visible){#selector{width:50px}}"
 							   "</style></head><body><div id='mask'></div><div id='fallback'></div>"
 							   "<div id='known'></div><div id='selector'></div></body></html>";
-	DD_EXPECT_EQ_I64(t, 10, (int64_t)wv_test_box_of(html, "mask", 1000).width);
-	DD_EXPECT_EQ_I64(t, 50, (int64_t)wv_test_box_of(html, "fallback", 1000).width);
+	DD_EXPECT_EQ_I64(t, 50, (int64_t)wv_test_box_of(html, "mask", 1000).width);
+	DD_EXPECT_EQ_I64(t, 10, (int64_t)wv_test_box_of(html, "fallback", 1000).width);
 	DD_EXPECT_EQ_I64(t, 50, (int64_t)wv_test_box_of(html, "known", 1000).width);
 	DD_EXPECT_EQ_I64(t, 50, (int64_t)wv_test_box_of(html, "selector", 1000).width);
 	wv_set_host(prev);
@@ -1712,30 +1724,6 @@ static void style_bgcolor_attribute_sets_background(dd_test* t)
 	wv_set_host(prev);
 }
 
-static void paint_masked_icon_no_background(dd_test* t)
-{
-	wv_test_host th;
-	wv_test_host_init(&th, t->alloc);
-	const wv_host* prev = wv_current_host();
-	wv_set_host(&th.host);
-
-	wv_document* doc = wv_test_create_and_render("<html><head><style>.icon{display:inline-block;width:20px;height:20px;"
-	                                             "background-color:#202122;mask-image:url(menu.svg)}</style></head>"
-	                                             "<body><span id='t' class='icon'></span></body></html>",
-	                                             1000, 896);
-	if (DD_EXPECT(t, doc != NULL))
-	{
-		wv_element* el = wv_test_element_with_id(wv_document_root(doc), "t");
-		if (DD_EXPECT(t, el != NULL && el->layout != NULL))
-		{
-			const wv_background* bg = wv_box_get_background(el->layout, true);
-			DD_EXPECT(t, bg == NULL || bg->color.alpha == 0);
-		}
-		wv_document_destroy(doc);
-	}
-	wv_set_host(prev);
-}
-
 typedef struct stand_in_image
 {
 	bool stand_in;
@@ -1791,6 +1779,25 @@ static void stand_in_release_image(void* ctx, wv_image* image)
 	dd_free(sh->alloc, image, sizeof(stand_in_image));
 }
 
+static void stand_in_host_init(stand_in_host* sh, const dd_allocator* alloc)
+{
+	memset(sh, 0, sizeof *sh);
+	sh->alloc = alloc;
+	sh->host.ctx = sh;
+	sh->host.alloc = alloc;
+	sh->host.create_font = wv_test_create_font;
+	sh->host.destroy_font = wv_test_destroy_font;
+	sh->host.text_width = wv_test_text_width;
+	sh->host.load_resource = stand_in_load_resource;
+	sh->host.image_size = stand_in_image_size;
+	sh->host.image_stand_in = stand_in_image_flag;
+	sh->host.release_image = stand_in_release_image;
+	sh->host.screen_size = wv_test_screen_size;
+	sh->host.screen_dpi = wv_test_screen_dpi;
+	sh->host.resolve_url = wv_test_resolve_url;
+	sh->host.transcode_to_utf8 = wv_test_transcode_to_utf8;
+}
+
 static int count_images_between(const wv_test_recorder* rec, int top, int bottom)
 {
 	int count = 0;
@@ -1807,21 +1814,7 @@ static int count_images_between(const wv_test_recorder* rec, int top, int bottom
 static void paint_stand_in_picture_no_background(dd_test* t)
 {
 	stand_in_host sh;
-	memset(&sh, 0, sizeof sh);
-	sh.alloc = t->alloc;
-	sh.host.ctx = &sh;
-	sh.host.alloc = t->alloc;
-	sh.host.create_font = wv_test_create_font;
-	sh.host.destroy_font = wv_test_destroy_font;
-	sh.host.text_width = wv_test_text_width;
-	sh.host.load_resource = stand_in_load_resource;
-	sh.host.image_size = stand_in_image_size;
-	sh.host.image_stand_in = stand_in_image_flag;
-	sh.host.release_image = stand_in_release_image;
-	sh.host.screen_size = wv_test_screen_size;
-	sh.host.screen_dpi = wv_test_screen_dpi;
-	sh.host.resolve_url = wv_test_resolve_url;
-	sh.host.transcode_to_utf8 = wv_test_transcode_to_utf8;
+	stand_in_host_init(&sh, t->alloc);
 
 	const wv_host* prev = wv_current_host();
 	wv_set_host(&sh.host);
@@ -1856,6 +1849,315 @@ static void paint_stand_in_picture_no_background(dd_test* t)
 		wv_document_destroy(doc);
 	}
 	wv_set_host(prev);
+}
+
+/* A page drawn at 400 by 300 into rec, its pictures, all 20 by 20, arrived or refused. */
+static void draw_with_pictures(dd_test* t, const char* html, bool arrive, wv_test_recorder* rec)
+{
+	stand_in_host sh;
+	stand_in_host_init(&sh, t->alloc);
+	const wv_host* prev = wv_current_host();
+	wv_set_host(&sh.host);
+	wv_test_recorder_init(rec);
+
+	wv_document* doc = wv_test_create_and_render(html, 400, 300);
+	if (DD_EXPECT(t, doc != NULL))
+	{
+		for (uint32_t i = 0; i < sh.arrival_count; i++)
+		{
+			stand_in_image* img = arrive ? (stand_in_image*)dd_alloc(t->alloc, sizeof *img) : NULL;
+			if (img)
+			{
+				img->stand_in = false;
+			}
+			wv_document_resource_arrived(doc, sh.arrivals[i].request, img != NULL, dd_string_make(NULL, 0),
+			                             dd_string_make(NULL, 0), (wv_image*)img);
+		}
+		wv_document_render(doc, 400);
+		const wv_pos client = {0, 0, 400, 300};
+		wv_document_draw(doc, &rec->device, 0, 0, &client);
+		wv_document_destroy(doc);
+	}
+	wv_set_host(prev);
+}
+
+static void paint_mask_is_filled_with_the_background(dd_test* t)
+{
+	static const char html[] = "<html><head><style>body{margin:0}.icon{width:20px;height:20px;"
+							   "background-color:#ff0000;mask-image:url(menu.svg)}</style></head>"
+							   "<body><div class='icon'></div></body></html>";
+	wv_test_recorder rec;
+	draw_with_pictures(t, html, false, &rec);
+	DD_EXPECT_EQ_U64(t, 0, (uint64_t)rec.tinted_count);
+	DD_EXPECT_EQ_U64(t, 0, (uint64_t)rec.fill_count);
+
+	draw_with_pictures(t, html, true, &rec);
+	DD_EXPECT_EQ_U64(t, 0, (uint64_t)rec.fill_count);
+	if (DD_EXPECT_EQ_U64(t, 1, (uint64_t)rec.tinted_count))
+	{
+		DD_EXPECT_EQ_I64(t, 20, (int64_t)rec.tinted[0].width);
+		DD_EXPECT_EQ_U64(t, 0xff, (uint64_t)rec.tints[0].red);
+		DD_EXPECT_EQ_U64(t, 0, (uint64_t)rec.tints[0].green);
+	}
+}
+
+static void paint_object_fit_keeps_the_shape(dd_test* t)
+{
+	wv_test_recorder rec;
+	draw_with_pictures(
+		t,
+		"<html><body style='margin:0'><img src='a.png' style='display:block;width:60px;height:40px;"
+		"object-fit:contain'><img src='b.png' style='display:block;width:60px;height:40px'></body></html>",
+		true, &rec);
+	if (DD_EXPECT_EQ_U64(t, 2, (uint64_t)rec.image_count))
+	{
+		DD_EXPECT_EQ_I64(t, 10, (int64_t)rec.images[0].x);
+		DD_EXPECT_EQ_I64(t, 40, (int64_t)rec.images[0].width);
+		DD_EXPECT_EQ_I64(t, 40, (int64_t)rec.images[0].height);
+		DD_EXPECT_EQ_I64(t, 60, (int64_t)rec.images[1].width);
+	}
+}
+
+static void paint_gradient_runs_between_its_stops(dd_test* t)
+{
+	wv_test_recorder rec;
+	draw_with_pictures(t,
+	                   "<html><body style='margin:0'><div style='width:20px;height:100px;"
+	                   "background-image:linear-gradient(to bottom,#ff0000 0,#0000ff 50px)'></div></body></html>",
+	                   true, &rec);
+	if (DD_EXPECT(t, rec.fill_count > 8))
+	{
+		const wv_color first = rec.fill_colors[0];
+		const wv_color last = rec.fill_colors[rec.fill_count - 1];
+		DD_EXPECT(t, first.red > 0xe0 && first.blue < 0x20);
+		DD_EXPECT(t, last.red == 0 && last.blue == 0xff);
+		int area = 0;
+		for (uint32_t i = 0; i < rec.fill_count; i++)
+		{
+			area += rec.fills[i].width * rec.fills[i].height;
+			DD_EXPECT(t, rec.fills[i].y < 50 || rec.fill_colors[i].blue == 0xff);
+		}
+		DD_EXPECT_EQ_I64(t, 2000, (int64_t)area);
+	}
+}
+
+static void paint_rounded_corners_are_cut(dd_test* t)
+{
+	wv_test_recorder rec;
+	draw_with_pictures(t,
+	                   "<html><body style='margin:0'><div style='width:100px;height:60px;border-radius:20px;"
+	                   "background-color:#00ff00'></div></body></html>",
+	                   true, &rec);
+	int widest = 0;
+	int narrowest = 1000;
+	int area = 0;
+	for (uint32_t i = 0; i < rec.fill_count; i++)
+	{
+		if (rec.fill_colors[i].alpha == 0xff)
+		{
+			widest = wv_max(widest, rec.fills[i].width);
+			area += rec.fills[i].width * rec.fills[i].height;
+			if (rec.fills[i].y == 0)
+			{
+				narrowest = wv_min(narrowest, rec.fills[i].width);
+			}
+		}
+	}
+	DD_EXPECT_EQ_I64(t, 100, (int64_t)widest);
+	DD_EXPECT(t, narrowest < 80);
+	/* A square of 40 less the circle in it is 343 pixels. */
+	DD_EXPECT(t, area > 6000 - 343 - 120 && area < 6000 - 200);
+}
+
+static void paint_form_controls_show_their_text(dd_test* t)
+{
+	wv_test_recorder rec;
+	draw_with_pictures(t,
+	                   "<html><body><input value='typed'><input placeholder='hint'><input type='submit' value='Go'>"
+	                   "<input type='hidden' value='secret'><input type='password' value='pw'>"
+	                   "<input value='unseen' style='opacity:0'></body></html>",
+	                   true, &rec);
+	DD_EXPECT(t, wv_test_rec_find_text(&rec, "typed", NULL));
+	DD_EXPECT(t, wv_test_rec_find_text(&rec, "hint", NULL));
+	DD_EXPECT(t, wv_test_rec_find_text(&rec, "Go", NULL));
+	DD_EXPECT(t, !wv_test_rec_find_text(&rec, "secret", NULL));
+	DD_EXPECT(t, !wv_test_rec_find_text(&rec, "pw", NULL));
+	DD_EXPECT(t, !wv_test_rec_find_text(&rec, "unseen", NULL));
+}
+
+typedef struct placed_case
+{
+	const char* name;
+	const char* html;
+	wv_pos want; /* -1 for what is not checked */
+} placed_case;
+
+/* Where the element whose id is t is placed, on a page 300 pixels wide without margins. */
+static void expect_placed(dd_test* t, const placed_case* cases, size_t count)
+{
+	wv_test_host th;
+	wv_test_host_init(&th, t->alloc);
+	const wv_host* prev = wv_current_host();
+	wv_set_host(&th.host);
+	for (size_t i = 0; i < count; i++)
+	{
+		char html[1024];
+		(void)snprintf(html, sizeof html,
+		               "<!doctype html><html><head><style>body{margin:0}td{padding:0}</style></head>"
+		               "<body>%s</body></html>",
+		               cases[i].html);
+		const wv_pos got = wv_test_box_of(html, "t", 300);
+		const wv_pos want = cases[i].want;
+		const bool ok = (want.x < 0 || want.x == got.x) && (want.y < 0 || want.y == got.y) &&
+		                (want.width < 0 || want.width == got.width) && (want.height < 0 || want.height == got.height);
+		if (!DD_EXPECT(t, ok))
+		{
+			printf("  %s: at %d,%d %dx%d\n", cases[i].name, got.x, got.y, got.width, got.height);
+		}
+	}
+	wv_set_host(prev);
+}
+
+static void style_values_and_shorthands(dd_test* t)
+{
+	static const placed_case cases[] = {
+		{"clamp", "<div id=t style='width:clamp(50px,50%,80px);height:1px'></div>", {0, 0, 80, 1}},
+		{"min and max", "<div id=t style='width:max(10px,min(40px,50%));height:1px'></div>", {0, 0, 40, 1}},
+		{"shorthand from a variable",
+	     "<div style='--p:1px 2px 3px 4px;padding:var(--p)'><div id=t style='height:5px'></div></div>",
+	     {4, 1, 294, 5}},
+		{"inset and logical sizes",
+	     "<div id=t style='position:absolute;inset:10px auto auto 20px;inline-size:30px;block-size:40px'></div>",
+	     {20, 10, 30, 40}},
+		{"margin-inline",
+	     "<div style='margin-inline:auto;width:100px'><div id=t style='height:1px'></div></div>",
+	     {100, 0, 100, 1}},
+		{"padding-inline",
+	     "<div style='padding-inline:7px 9px'><div id=t style='height:1px'></div></div>",
+	     {7, 0, 284, 1}},
+		{"left and right give a width",
+	     "<div id=t style='position:absolute;left:10px;right:20px;top:0;height:1px'></div>",
+	     {10, 0, 270, 1}},
+	};
+	expect_placed(t, cases, sizeof cases / sizeof cases[0]);
+}
+
+static void layout_flex_alignment(dd_test* t)
+{
+	static const placed_case cases[] = {
+		{"auto margin",
+	     "<div style='display:flex'><div id=t style='margin-left:auto;width:50px;height:1px'></div></div>",
+	     {250, 0, 50, 1}},
+		{"row-reverse",
+	     "<div style='display:flex;flex-direction:row-reverse'><div id=t style='width:50px;height:1px'></div>"
+	     "<div style='width:60px'></div></div>",
+	     {250, 0, 50, 1}},
+		{"order",
+	     "<div style='display:flex'><div id=t style='order:2;width:50px;height:1px'></div>"
+	     "<div style='width:60px'></div></div>",
+	     {60, 0, 50, 1}},
+		{"column-gap",
+	     "<div style='display:flex;column-gap:10px'><div style='width:60px'></div>"
+	     "<div id=t style='width:50px;height:1px'></div></div>",
+	     {70, 0, 50, 1}},
+		{"align-items",
+	     "<div style='display:flex;height:100px;align-items:center'><div id=t style='width:50px;height:20px'></div></div>",
+	     {0, 40, 50, 20}},
+		{"align-content",
+	     "<div style='display:flex;flex-wrap:wrap;height:100px;align-content:flex-end'>"
+	     "<div style='width:200px;height:20px'></div><div id=t style='width:200px;height:20px'></div></div>",
+	     {0, 80, 200, 20}},
+		{"column in a min-height",
+	     "<div style='display:flex;flex-direction:column;min-height:100px;justify-content:flex-end'>"
+	     "<div id=t style='height:20px'></div></div>",
+	     {0, 80, 300, 20}},
+		{"percentage of a stretched item",
+	     "<div style='display:flex;height:100px'><div style='width:50px'><div id=t style='height:100%'></div></div></div>",
+	     {0, 0, 50, 100}},
+	};
+	expect_placed(t, cases, sizeof cases / sizeof cases[0]);
+}
+
+static void layout_grid_tracks_and_alignment(dd_test* t)
+{
+#define CELL "<div style='height:10px'></div>"
+	static const placed_case cases[] = {
+		{"auto-fill",
+	     "<div style='display:grid;grid-template-columns:repeat(auto-fill,90px)'>" CELL CELL CELL
+	     "<div id=t style='height:10px'></div></div>",
+	     {0, 10, 90, 10}},
+		{"auto-fit",
+	     "<div style='display:grid;grid-template-columns:repeat(auto-fit,minmax(90px,1fr))'>" CELL
+	     "<div id=t style='height:10px'></div></div>",
+	     {150, 0, 150, 10}},
+		{"align-content and justify-content",
+	     "<div style='display:grid;height:100px;grid-template-columns:50px;place-content:center end'>"
+	     "<div id=t style='height:20px'></div></div>",
+	     {250, 40, 50, 20}},
+		{"justify-items",
+	     "<div style='display:grid;justify-items:center'><div id=t style='width:100px;height:1px'></div></div>",
+	     {100, 0, 100, 1}},
+		{"order",
+	     "<div style='display:grid'><div id=t style='order:1;height:10px'></div>" CELL "</div>",
+	     {0, 10, 300, 10}},
+		{"as wide as its content",
+	     "<div id=t style='float:left;display:grid;grid-template-columns:repeat(2,max-content)'>"
+	     "<div style='width:30px;height:5px'></div><div style='width:40px'></div></div>",
+	     {0, 0, 70, 5}},
+		{"a row that is full gets another column",
+	     "<div style='display:grid;grid-template-columns:50px;grid-auto-columns:60px'><div style='grid-row:1'></div>"
+	     "<div id=t style='grid-row:1;height:10px'></div></div>",
+	     {50, 0, 60, 10}},
+	};
+#undef CELL
+	expect_placed(t, cases, sizeof cases / sizeof cases[0]);
+}
+
+static void layout_tables_and_replaced_boxes(dd_test* t)
+{
+	static const placed_case cases[] = {
+		{"center aligns a table",
+	     "<center><table style='border-spacing:0;width:100px'><tr><td id=t>x</table></center>",
+	     {100, 0, 100, 18}},
+		{"center leaves its table's text alone",
+	     "<center><table style='border-spacing:0;width:100px'><tr><td><svg id=t width=40 height=20></svg></table></center>",
+	     {100, -1, 40, 20}},
+		{"percentage columns of an auto table",
+	     "<table id=t style='border-spacing:0'><tr><td style='width:50%'><div style='width:40px;height:5px'></div>"
+	     "<td><div style='width:30px'></div></table>",
+	     {0, 0, 80, 5}},
+		{"beside a cell two rows and two columns large",
+	     "<table style='border-spacing:0'><tr><td rowspan=2 colspan=2>x<td>y<tr><td id=t>z</table>",
+	     {9, 18, 9, 18}},
+		{"inline-block's min-width",
+	     "<span id=t style='display:inline-block;min-width:100px'>x</span>",
+	     {0, -1, 100, 18}},
+		{"inline svg", "<svg id=t width=40 height=20></svg>", {0, -1, 40, 20}},
+	};
+	expect_placed(t, cases, sizeof cases / sizeof cases[0]);
+}
+
+/* What the standard makes of markup that is not where a table allows it. */
+static void layout_misplaced_table_content(dd_test* t)
+{
+	static const placed_case cases[] = {
+		{"an element goes before the table",
+	     "<table><tr><td>x<tr><div id=t style='height:10px'></div></table>",
+	     {0, 0, 300, 10}},
+		{"the table comes after it",
+	     "<table id=t><tr><td>x<tr><div style='height:10px'></div></table>",
+	     {0, 10, 13, 22}},
+		{"text goes before the table", "<table id=t>word<tr><td>x</table>", {0, 18, 13, 22}},
+		{"a cell with no row", "<table style='border-spacing:0'><td id=t>x</table>", {0, 0, 9, 18}},
+		{"a form between rows",
+	     "<table style='border-spacing:0'><form><tr><td>x</form><td id=t>x</table>",
+	     {9, 0, 9, 18}},
+		{"a table in a table",
+	     "<table style='border-spacing:0'><tr><td>x</tr><table id=t style='border-spacing:0'><tr><td>x</table>",
+	     {0, 18, 9, 18}},
+		{"a div that ends itself does not", "<div id='t'/><p style='margin:0;height:20px'></p>", {0, 0, 300, 20}},
+	};
+	expect_placed(t, cases, sizeof cases / sizeof cases[0]);
 }
 
 static void layout_fragment_finds_by_id_or_name(dd_test* t)
@@ -1963,6 +2265,89 @@ static void paint_display_list_replays_at_scroll(dd_test* t)
 		DD_EXPECT_EQ_I64(t, 60, (int64_t)scr_flowing.y);
 		DD_EXPECT_EQ_I64(t, top_fixed.y, (int64_t)scr_fixed.y);
 		DD_EXPECT(t, doc->display_list.items.len > 0);
+		wv_document_destroy(doc);
+	}
+	wv_set_host(prev);
+}
+
+/* A box is clipped by every box that clips it, and by none it is only written in; what is seen of it is what is hit. */
+static void paint_clips_nest_and_positioned_boxes_escape(dd_test* t)
+{
+#define CLIP "<div style='overflow:hidden;width:50px;height:50px'>"
+#define OUTSIDE "left:100px;top:0;width:20px;height:20px'></div>"
+	static const placed_case cases[] = {
+		{"nested",
+	     "<div style='overflow:hidden;width:50px;height:30px'><div style='overflow:hidden;width:200px;height:200px'>"
+	     "<div id=t style='width:200px;height:200px'></div></div></div>",
+	     {0, 0, 50, 30}},
+		{"apart",
+	     CLIP "<div style='margin-left:100px;overflow:hidden;width:50px;height:50px'>"
+	          "<div id=t style='width:20px;height:20px'></div></div></div>",
+	     {0, 0, 0, 0}},
+		{"absolute, held outside the clip",
+	     CLIP "<div id=t style='position:absolute;" OUTSIDE "</div>",
+	     {100, 0, 20, 20}},
+		{"absolute, held by the clip",
+	     "<div style='position:relative;overflow:hidden;width:50px;height:50px'>"
+	     "<div id=t style='position:absolute;" OUTSIDE "</div>",
+	     {0, 0, 0, 0}},
+		{"absolute, held inside the clip",
+	     CLIP "<div style='position:relative'><div id=t style='position:absolute;" OUTSIDE "</div></div>",
+	     {0, 0, 0, 0}},
+		{"absolute, one clip escaped",
+	     "<div style='position:relative;overflow:hidden;width:110px;height:50px'>" CLIP
+	     "<div id=t style='position:absolute;" OUTSIDE "</div></div>",
+	     {100, 0, 10, 20}},
+		{"relative", CLIP "<div id=t style='position:relative;" OUTSIDE "</div>", {0, 0, 0, 0}},
+		{"fixed, in all of them",
+	     "<div style='position:relative;overflow:hidden;width:50px;height:50px'>" CLIP
+	     "<div style='position:relative'><div id=t style='position:fixed;" OUTSIDE "</div></div></div>",
+	     {100, 0, 20, 20}},
+		{"the body's overflow is the window's",
+	     "<style>body{overflow:hidden;height:10px}</style><div id=t style='margin:20px 0 0 100px;width:20px;"
+	     "height:20px'></div>",
+	     {100, 0, 20, 20}},
+	};
+#undef OUTSIDE
+#undef CLIP
+	wv_test_host th;
+	wv_test_host_init(&th, t->alloc);
+	const wv_host* prev = wv_current_host();
+	wv_set_host(&th.host);
+	for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++)
+	{
+		char html[1024];
+		(void)snprintf(html, sizeof html,
+		               "<!doctype html><html><head><style>body{margin:0}#t{background:#010203}</style></head>"
+		               "<body>%s</body></html>",
+		               cases[i].html);
+		wv_document* doc = wv_test_create_and_render(html, 300, 300);
+		if (!DD_EXPECT(t, doc != NULL))
+		{
+			continue;
+		}
+		wv_test_recorder rec;
+		wv_test_recorder_init(&rec);
+		const wv_pos client = {0, 0, 300, 300};
+		wv_document_draw(doc, &rec.device, 0, 0, &client);
+		DD_EXPECT_EQ_U64(t, 0, rec.clip_count);
+		wv_pos seen = {0};
+		for (uint32_t k = 0; k < rec.fill_count && k < 32; k++)
+		{
+			if (rec.fill_colors[k].red == 1 && rec.fill_colors[k].blue == 3)
+			{
+				seen = rec.fill_seen[k];
+			}
+		}
+		const wv_pos want = cases[i].want;
+		const wv_box* at = wv_box_get_element_by_point(doc->layout_root, want.width ? want.x + 5 : 105, seen.y + 5,
+		                                               want.width ? want.x + 5 : 105, seen.y + 5);
+		const bool hit = at && at->element == wv_test_element_with_id(wv_document_root(doc), "t");
+		if (!DD_EXPECT(t, seen.x == want.x && seen.width == want.width && seen.height == want.height) ||
+		    !DD_EXPECT(t, hit == (want.width > 0)))
+		{
+			printf("  %s: %d,%d %dx%d, hit %d\n", cases[i].name, seen.x, seen.y, seen.width, seen.height, hit);
+		}
 		wv_document_destroy(doc);
 	}
 	wv_set_host(prev);
@@ -2336,13 +2721,12 @@ static void layout_deep_nesting_is_capped(dd_test* t)
 	const wv_host* prev = wv_current_host();
 	wv_set_host(&th.host);
 
-	/* Nested tables are left out: each level lays its cells out several times, so their cost grows with the power
-	   of the depth long before the cap. */
 	static const char* const opens[] = {"<div>",
 	                                    "<span>",
 	                                    "<ul><li>",
 	                                    "<div style='display:flex'>",
 	                                    "<b><i>",
+	                                    "<table><tr><td>",
 	                                    "<span><div>",
 	                                    "<div style='float:left'>",
 	                                    "<div style='position:relative'>"};
@@ -2460,8 +2844,8 @@ static void layout_column_flex_stacks_in_its_height(dd_test* t)
 	wv_set_host(prev);
 }
 
-/* A column too short for its items shrinks none below its content or its min-height; an item that clips, that has a
-   height of its own or that says min-height:0 still shrinks. */
+/* A column too short for its items shrinks none below its content or its min-height, whatever height it asks for; an
+   item that clips, that is empty or that says min-height:0 still shrinks. */
 static void layout_column_flex_keeps_minimum_heights(dd_test* t)
 {
 	wv_test_host th;
@@ -2480,6 +2864,15 @@ static void layout_column_flex_keeps_minimum_heights(dd_test* t)
 							   "<div id='f' style='height:50px'></div></div>"
 							   "<div style='display:flex;flex-direction:column;height:60px'>"
 							   "<div id='g' style='min-height:0'><div style='height:80px'></div></div></div>"
+							   "<div style='display:flex;flex-direction:column;height:60px'>"
+							   "<div id='h' style='height:80px;padding:5px'><div style='height:30px'></div></div>"
+							   "<div id='i' style='height:80px'><div style='height:90px'></div></div></div>"
+							   "<div style='display:flex;flex-direction:column;height:20px'>"
+							   "<div id='j' style='height:80px;display:flex'><div><div style='height:30px'></div></div>"
+							   "</div></div>"
+							   "<div style='display:flex;width:400px'>"
+							   "<div id='k' style='width:200px;padding:0 100px'></div>"
+							   "<div id='l' style='width:200px'></div></div>"
 							   "</body></html>";
 	DD_EXPECT_EQ_I64(t, 80, (int64_t)wv_test_box_of(html, "a", 400).height);
 	DD_EXPECT_EQ_I64(t, 20, (int64_t)wv_test_box_of(html, "b", 400).height);
@@ -2488,6 +2881,12 @@ static void layout_column_flex_keeps_minimum_heights(dd_test* t)
 	DD_EXPECT_EQ_I64(t, 40, (int64_t)wv_test_box_of(html, "e", 400).height);
 	DD_EXPECT_EQ_I64(t, 20, (int64_t)wv_test_box_of(html, "f", 400).height);
 	DD_EXPECT_EQ_I64(t, 60, (int64_t)wv_test_box_of(html, "g", 400).height);
+	DD_EXPECT_EQ_I64(t, 40, (int64_t)wv_test_box_of(html, "h", 400).height);
+	DD_EXPECT_EQ_I64(t, 80, (int64_t)wv_test_box_of(html, "i", 400).height);
+	DD_EXPECT_EQ_I64(t, 30, (int64_t)wv_test_box_of(html, "j", 400).height);
+	/* The edges take no part in the shrinking: both contents lose as much. */
+	DD_EXPECT_EQ_I64(t, 300, (int64_t)wv_test_box_of(html, "k", 400).width);
+	DD_EXPECT_EQ_I64(t, 100, (int64_t)wv_test_box_of(html, "l", 400).width);
 	wv_set_host(prev);
 }
 
@@ -2616,6 +3015,276 @@ static void layout_head_ends_at_content(dd_test* t)
 	wv_set_host(prev);
 }
 
+/* The markup that leaves its end tags out: each child's parent is the element with this id. */
+static void layout_omitted_end_tags(dd_test* t)
+{
+	static const struct
+	{
+		const char* html;
+		const char* child;
+		const char* parent;
+	} cases[] = {
+		{"<table><tr id=r><td id=a><b>1<td id=c>2</table>", "c", "r"},
+		{"<table id=t><tbody id=b><tr><td><i>1<tr id=c><td>2</table>", "c", "b"},
+		{"<table id=t><thead><tr><th>1<tbody id=c><tr><td>2</table>", "c", "t"},
+		{"<ul id=u><li><b>1<li id=c>2</ul>", "c", "u"},
+		{"<dl id=d><dt><b>1<dd id=c>2</dl>", "c", "d"},
+		/* An inner list or table is its own scope. */
+		{"<ul><li id=o>1<ul><li>2</ul><p id=c>3</ul>", "c", "o"},
+		{"<table><tr><td id=o><table><tr><td>1</table><p id=c>2</table>", "c", "o"},
+		/* An end tag with nothing of its own open in the cell does not end the cell. */
+		{"<div><table><tr><td id=o>1</div><p id=c>2</table></div>", "c", "o"},
+	};
+	wv_test_host th;
+	wv_test_host_init(&th, t->alloc);
+	const wv_host* prev = wv_current_host();
+	wv_set_host(&th.host);
+	for (size_t i = 0; i < sizeof cases / sizeof cases[0]; ++i)
+	{
+		wv_document* doc = wv_test_create_and_render(cases[i].html, 400, 300);
+		if (!DD_EXPECT(t, doc != NULL))
+		{
+			continue;
+		}
+		wv_element* c = wv_test_element_with_id(wv_document_root(doc), cases[i].child);
+		if (DD_EXPECT(t, c != NULL))
+		{
+			DD_EXPECT_STR(t, cases[i].parent, wv_element_attr(wv_element_parent(c), "id"));
+		}
+		wv_document_destroy(doc);
+	}
+	wv_set_host(prev);
+}
+
+static void layout_first_of_repeated_attributes_wins(dd_test* t)
+{
+	wv_test_host th;
+	wv_test_host_init(&th, t->alloc);
+	const wv_host* prev = wv_current_host();
+	wv_set_host(&th.host);
+	wv_document* doc = wv_test_create_and_render("<p id='x' class='a' class='b'>1</p>", 400, 300);
+	if (DD_EXPECT(t, doc != NULL))
+	{
+		DD_EXPECT_STR(t, "a", wv_element_attr(wv_test_element_with_id(wv_document_root(doc), "x"), "class"));
+		wv_document_destroy(doc);
+	}
+	wv_set_host(prev);
+}
+
+/* ":root" is the html element and nothing inside it, and it has no place among siblings. */
+static void style_root_is_the_document_element(dd_test* t)
+{
+	wv_test_host th;
+	wv_test_host_init(&th, t->alloc);
+	const wv_host* prev = wv_current_host();
+	wv_set_host(&th.host);
+	DD_EXPECT_EQ_I64(
+		t, 70,
+		wv_test_box_of("<html><head><style>body{margin:0}#x{width:40px}:root #x{width:70px}"
+	                   ":root:first-child #x{width:90px}</style></head><body><p id='x'>1</p></body></html>",
+	                   "x", 600)
+			.width);
+	DD_EXPECT_EQ_I64(t, 40,
+	                 wv_test_box_of("<html><head><style>body{margin:0}#x{width:40px}body:root #x{width:70px}"
+	                                "</style></head><body><p id='x'>1</p></body></html>",
+	                                "x", 600)
+	                     .width);
+	wv_set_host(prev);
+}
+
+static void style_nth_child_extremes(dd_test* t)
+{
+	wv_test_host th;
+	wv_test_host_init(&th, t->alloc);
+	const wv_host* prev = wv_current_host();
+	wv_set_host(&th.host);
+	DD_EXPECT_EQ_I64(t, 40,
+	                 wv_test_box_of("<style>#x{width:40px}#x:nth-child(-1n-2147483648){width:50px}"
+	                                "#x:nth-child(-2147483648n-2147483648){width:60px}</style><p id='x'>1</p>",
+	                                "x", 600)
+	                     .width);
+	wv_set_host(prev);
+}
+
+/* A brace, a quote or a comment's start inside a string or an unquoted url() is part of it. */
+static void style_braces_in_strings_and_urls(dd_test* t)
+{
+	static const char* const sheets[] = {
+		"#y::before{content:'}'}#x{width:70px}",
+		"#y::before{content:'\\'}'}#x{width:70px}",
+		"#y{background:url(a}b.png)}#x{width:70px}",
+		"#y{background:url(//e.test/*/a.png)}#x{width:70px}",
+		"@media all{#y::before{content:'}'}#x{width:70px}}",
+		/* A url that the sheet ends in: nothing past its end is read. */
+		"#x{width:70px}@media all{#y{background:url(",
+		"#x{width:70px}/**/#y{background:url( ",
+	};
+	wv_test_host th;
+	wv_test_host_init(&th, t->alloc);
+	const wv_host* prev = wv_current_host();
+	wv_set_host(&th.host);
+	for (size_t i = 0; i < sizeof sheets / sizeof sheets[0]; ++i)
+	{
+		char html[256];
+		(void)snprintf(html, sizeof html, "<style>%s</style><p id='x'>1</p>", sheets[i]);
+		DD_EXPECT_EQ_I64(t, 70, wv_test_box_of(html, "x", 600).width);
+	}
+	wv_set_host(prev);
+}
+
+/* Rules, conditions and selectors nested past their limits are dropped, and the rules after them still apply. */
+static void style_deep_nesting_is_refused(dd_test* t)
+{
+	static const struct
+	{
+		const char* before;
+		const char* open;
+		const char* middle;
+		const char* close;
+		const char* after;
+	} cases[] = {
+		{"", "@media all{", "#x{width:50px}", "}", ""},
+		{"@media ", "(", "all", ")", "{#x{width:50px}}"},
+		{"@supports ", "(", "color:red", ")", "{#x{width:50px}}"},
+		{"", ":not(", "#x", ")", "{color:red}"},
+		{"", "p ", "#x", "", "{width:50px}"},
+	};
+	enum
+	{
+		depth = 20000
+	};
+	wv_test_host th;
+	wv_test_host_init(&th, t->alloc);
+	const wv_host* prev = wv_current_host();
+	wv_set_host(&th.host);
+	for (size_t i = 0; i < sizeof cases / sizeof cases[0]; ++i)
+	{
+		dd_arena a;
+		dd_arena_init_growable(&a, t->alloc, 0);
+		wv_sb html;
+		wv_sb_init(&html, &a);
+		wv_sb_adds(&html, "<style>#x{width:40px;margin:0}");
+		wv_sb_adds(&html, cases[i].before);
+		for (int d = 0; d < depth; ++d)
+		{
+			wv_sb_adds(&html, cases[i].open);
+		}
+		wv_sb_adds(&html, cases[i].middle);
+		for (int d = 0; d < depth; ++d)
+		{
+			wv_sb_adds(&html, cases[i].close);
+		}
+		wv_sb_adds(&html, cases[i].after);
+		wv_sb_adds(&html, "#x{height:30px}</style><p id='x'>1</p>");
+		const wv_pos x = wv_test_box_of(wv_sb_str(&html), "x", 600);
+		DD_EXPECT_EQ_I64(t, 40, x.width);
+		DD_EXPECT_EQ_I64(t, 30, x.height);
+		dd_arena_free(&a);
+	}
+	wv_set_host(prev);
+}
+
+/* A grid has at most 1000 tracks a side, wherever its lines, spans and repeats would put them, and the gaps between
+   them add up to a length. */
+static void layout_huge_grids_are_bounded(dd_test* t)
+{
+	static const char* const grids[] = {
+		"<div style='display:grid;grid-gap:16777216px'><p style='grid-row:2147483647'>1</p><p>2</p></div>",
+		"<div style='display:grid'><p style='grid-column:-2147483648/2147483647'>1</p></div>",
+		"<div style='display:grid;grid-template-columns:repeat(100000,1px)'><p>1</p></div>",
+		"<div style='display:grid;grid-template-columns:repeat(1000,repeat(1000,repeat(1000,1px)))'><p>1</p></div>",
+		"<div style='display:grid;gap:16777216px'><p style='grid-row:span 1000;grid-column:span 1000'>1</p></div>",
+		"<table style='border-spacing:16777216px'><tr><td colspan=1000>1<tr><td>2<tr><td rowspan=1000>3</table>",
+	};
+	wv_test_host th;
+	wv_test_host_init(&th, t->alloc);
+	const wv_host* prev = wv_current_host();
+	wv_set_host(&th.host);
+	for (size_t i = 0; i < sizeof grids / sizeof grids[0]; ++i)
+	{
+		wv_document* doc = wv_test_create_and_render(grids[i], 800, 600);
+		if (DD_EXPECT(t, doc != NULL))
+		{
+			const int h = wv_document_height(doc);
+			DD_EXPECT(t, h >= 0 && h <= 2 * WV_MAX_PX);
+			wv_document_destroy(doc);
+		}
+	}
+	wv_set_host(prev);
+}
+
+/* Rows that each span 1000 columns ask for far more cells than they are written with. */
+static void layout_spans_make_a_bounded_table(dd_test* t)
+{
+	enum
+	{
+		ROWS = 3000
+	};
+	static const char row[] = "<tr><td colspan=1000>x";
+	wv_test_host th;
+	wv_test_host_init(&th, t->alloc);
+	const wv_host* prev = wv_current_host();
+	wv_set_host(&th.host);
+	const size_t size = 16 + ROWS * (sizeof row - 1);
+	char* html = (char*)dd_alloc(t->alloc, size);
+	if (DD_EXPECT(t, html != NULL))
+	{
+		size_t len = (size_t)snprintf(html, size, "<table>");
+		for (int i = 0; i < ROWS; i++)
+		{
+			memcpy(html + len, row, sizeof row);
+			len += sizeof row - 1;
+		}
+		wv_document* doc = wv_test_create_and_render(html, 800, 600);
+		if (DD_EXPECT(t, doc != NULL))
+		{
+			DD_EXPECT(t, doc->empty_cells <= 1000000);
+			DD_EXPECT(t, wv_document_height(doc) >= ROWS * 18);
+			wv_document_destroy(doc);
+		}
+		dd_free(t->alloc, html, size);
+	}
+	wv_set_host(prev);
+}
+
+/* Bare text in a flex or grid container is an item: one a run, however many its words, with its height counted. */
+static void layout_text_in_flex_and_grid_is_an_item(dd_test* t)
+{
+	static const struct
+	{
+		const char* content;
+		int lines;
+	} cases[] = {
+		{"one two", 1},
+		{" one two <p style='margin:0'>three</p> ", 2},
+		{" one <i style='display:none'>-</i> two ", 1},
+		{" <p style='margin:0'>one</p> \n <p style='margin:0'>two</p> ", 2},
+	};
+	wv_test_host th;
+	wv_test_host_init(&th, t->alloc);
+	const wv_host* prev = wv_current_host();
+	wv_set_host(&th.host);
+	const int line = wv_test_box_of("<div id='x'>one</div>", "x", 600).height;
+	DD_EXPECT(t, line > 0);
+	for (size_t i = 0; i < sizeof cases / sizeof cases[0]; ++i)
+	{
+		char html[256];
+		(void)snprintf(html, sizeof html, "<div id='x' style='display:grid'>%s</div>", cases[i].content);
+		DD_EXPECT_EQ_I64(t, (int64_t)cases[i].lines * line, wv_test_box_of(html, "x", 600).height);
+		(void)snprintf(html, sizeof html, "<div id='x' style='display:flex'>%s</div>", cases[i].content);
+		DD_EXPECT_EQ_I64(t, line, wv_test_box_of(html, "x", 600).height);
+		(void)snprintf(html, sizeof html, "<div id='x' style='display:flex;flex-direction:column'>%s</div>",
+		               cases[i].content);
+		DD_EXPECT_EQ_I64(t, (int64_t)cases[i].lines * line, wv_test_box_of(html, "x", 600).height);
+	}
+	/* The gap falls between items, not between the words of one. */
+	const int words = wv_test_box_of("<div id='x' style='float:left'>one two</div>", "x", 600).width;
+	const char* gap =
+		"<body style='margin:0'><div style='display:flex;gap:50px'>one two<p id='x' style='margin:0'>three</p></div>";
+	DD_EXPECT_EQ_I64(t, (int64_t)words + 50, wv_test_box_of(gap, "x", 600).x);
+	wv_set_host(prev);
+}
+
 static const dd_test_case layout_cases[] = {
 	{"extreme_z_index_keeps_order", paint_extreme_z_index_keeps_order},
 	{"ordered_list_saturates_at_int_max", paint_ordered_list_saturates_at_int_max},
@@ -2691,12 +3360,22 @@ static const dd_test_case layout_cases[] = {
 	{"author_rules_outrank_ua", style_author_rules_outrank_ua},
 	{"smaller_larger_scale_parent_font", style_smaller_larger_scale_parent_font},
 	{"bgcolor_attribute_sets_background", style_bgcolor_attribute_sets_background},
-	{"masked_icon_paints_no_background", paint_masked_icon_no_background},
+	{"mask_is_filled_with_the_background", paint_mask_is_filled_with_the_background},
+	{"object_fit_keeps_the_shape", paint_object_fit_keeps_the_shape},
+	{"gradient_runs_between_its_stops", paint_gradient_runs_between_its_stops},
+	{"rounded_corners_are_cut", paint_rounded_corners_are_cut},
+	{"form_controls_show_their_text", paint_form_controls_show_their_text},
+	{"values_and_shorthands", style_values_and_shorthands},
+	{"flex_alignment", layout_flex_alignment},
+	{"grid_tracks_and_alignment", layout_grid_tracks_and_alignment},
+	{"tables_and_replaced_boxes", layout_tables_and_replaced_boxes},
+	{"misplaced_table_content", layout_misplaced_table_content},
 	{"stand_in_picture_paints_no_background", paint_stand_in_picture_no_background},
 	{"fragment_finds_by_id_or_name", layout_fragment_finds_by_id_or_name},
 	{"list_bullet_keeps_layout_size", paint_list_bullet_keeps_layout_size},
 	{"ordered_list_numbers_items", paint_ordered_list_numbers_items},
 	{"display_list_replays_at_scroll", paint_display_list_replays_at_scroll},
+	{"paint_clips_nest_and_positioned_boxes_escape", paint_clips_nest_and_positioned_boxes_escape},
 	{"paint_stops_when_a_clip_cannot_be_kept", paint_stops_when_a_clip_cannot_be_kept},
 	{"paint_retries_an_incomplete_display_list", paint_retries_an_incomplete_display_list},
 	{"line_keeps_glued_words_when_copy_is_refused", layout_line_keeps_glued_words_when_copy_is_refused},
@@ -2715,6 +3394,15 @@ static const dd_test_case layout_cases[] = {
 	{"paragraph_closes_across_inline_elements", layout_paragraph_closes_across_inline_elements},
 	{"second_body_merges_into_the_first", layout_second_body_merges_into_the_first},
 	{"head_ends_at_content", layout_head_ends_at_content},
+	{"omitted_end_tags", layout_omitted_end_tags},
+	{"first_of_repeated_attributes_wins", layout_first_of_repeated_attributes_wins},
+	{"root_is_the_document_element", style_root_is_the_document_element},
+	{"nth_child_extremes", style_nth_child_extremes},
+	{"braces_in_strings_and_urls", style_braces_in_strings_and_urls},
+	{"deep_nesting_is_refused", style_deep_nesting_is_refused},
+	{"spans_make_a_bounded_table", layout_spans_make_a_bounded_table},
+	{"huge_grids_are_bounded", layout_huge_grids_are_bounded},
+	{"text_in_flex_and_grid_is_an_item", layout_text_in_flex_and_grid_is_an_item},
 };
 
 const dd_test_suite wv_layout_suite = {"layout", layout_cases, sizeof layout_cases / sizeof layout_cases[0]};

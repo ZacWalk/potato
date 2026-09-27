@@ -1,0 +1,3 @@
+# Vendored from dd and checked by dd-h.
+include/dd.h
+tests/dd_test.h

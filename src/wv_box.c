@@ -312,6 +312,57 @@ static wv_box* wrap_captions(wv_box* b, wv_box* table)
 	return wrapper;
 }
 
+/* Gives each run of text in a flex or grid container the anonymous block that is its item. White space at the ends of
+   a run, or alone between two items, generates nothing. */
+static void wrap_item_text(wv_box* b)
+{
+	bool any = false;
+	for (uint32_t i = 0; i < b->children.len && !any; i++)
+	{
+		any = wv_box_is_text(b->children.p[i]);
+	}
+	if (!any || !wv_box_lays_out_items(b))
+	{
+		return;
+	}
+
+	const wv_box_vec children = b->children;
+	memset(&b->children, 0, sizeof b->children);
+	for (uint32_t i = 0; i < children.len;)
+	{
+		if (!wv_box_is_text(children.p[i]))
+		{
+			add_child(b, children.p[i++]);
+			continue;
+		}
+		uint32_t next = i;
+		while (next < children.len && wv_box_is_text(children.p[next]))
+		{
+			++next;
+		}
+		uint32_t start = i;
+		uint32_t end = next;
+		while (start < end && wv_box_is_white_space(children.p[start]))
+		{
+			++start;
+		}
+		while (end > start && wv_box_is_white_space(children.p[end - 1]))
+		{
+			--end;
+		}
+		wv_box* item = start < end ? make_anonymous(b, WV_DISPLAY_BLOCK, WV_EL_ANONYMOUS) : NULL;
+		if (item)
+		{
+			add_child(b, item);
+			for (uint32_t j = start; j < end; j++)
+			{
+				add_child(item, children.p[j]);
+			}
+		}
+		i = next;
+	}
+}
+
 static const char absent_attr[] = "";
 
 static bool has_attr(const wv_element* el, const char* name)
@@ -322,6 +373,11 @@ static bool has_attr(const wv_element* el, const char* name)
 /* Appends the boxes of el's children: their own, or their children's for display: contents. */
 static void add_child_boxes(wv_box* b, wv_element* el, bool* after_space)
 {
+	/* A list's options are drawn by it. */
+	if (el->type == WV_EL_FIELD)
+	{
+		return;
+	}
 	wv_document* doc = b->doc;
 	/* The style of el's runs of text, looked up for the first. */
 	const wv_computed* text_style = NULL;
@@ -439,6 +495,7 @@ static void build_children(wv_box* b, wv_element* el)
 	bool after_space = false;
 	add_child_boxes(b, el, &after_space);
 	fix_table_children(b);
+	wrap_item_text(b);
 	wv_box_init_table(b);
 }
 
@@ -605,10 +662,42 @@ void wv_box_mark_dirty(wv_box* b)
 		if (box->cache)
 		{
 			box->cache->memo.epoch = -1;
-			box->cache->measured[0].epoch = -1;
-			box->cache->measured[1].epoch = -1;
+			for (int i = 0; i < WV_MEASURED_WIDTHS; i++)
+			{
+				box->cache->measured[i].epoch = -1;
+			}
+			box->cache->row_item.epoch = -1;
 		}
 	}
+}
+
+/* Gives e's runs of text in box its new style. True when one changed size. */
+static bool restyle_text(wv_box* box, const wv_element* e, bool fonts)
+{
+	bool resized = false;
+	for (uint32_t i = 0; i < box->children.len; i++)
+	{
+		wv_box* child = box->children.p[i];
+		if (!wv_box_is_text(child) || child->element->parent != e)
+		{
+			continue;
+		}
+		child->css = wv_anonymous_style(box->doc, e->css, WV_DISPLAY_INLINE);
+		if (!fonts)
+		{
+			continue;
+		}
+		const wv_size before = child->size;
+		wv_box_init_text(child);
+		resized = resized || child->size.width != before.width || child->size.height != before.height;
+	}
+	return resized;
+}
+
+/* The anonymous block wrap_item_text gave a run of text. */
+static bool is_text_item(const wv_box* box, const wv_box* child)
+{
+	return child->type == WV_EL_ANONYMOUS && child->css->display == WV_DISPLAY_BLOCK && wv_box_lays_out_items(box);
 }
 
 /* False when the tree has to be built again. */
@@ -641,7 +730,7 @@ static bool restyle_visit(wv_element* e, wv_style_change* needed)
 		const wv_box* child = box->children.p[i];
 		/* Anonymous boxes inherit what changed, and generated content the restyle made again has left boxes whose
 		   elements are gone: the tree is built again for both. */
-		if (change != WV_CHANGE_NONE && child->type == WV_EL_ANONYMOUS)
+		if (change != WV_CHANGE_NONE && child->type == WV_EL_ANONYMOUS && !is_text_item(box, child))
 		{
 			return false;
 		}
@@ -658,22 +747,19 @@ static bool restyle_visit(wv_element* e, wv_style_change* needed)
 		{
 			box->marker->css = e->css;
 		}
-		bool resized = false;
+		bool resized = restyle_text(box, e, fonts);
 		for (uint32_t i = 0; i < box->children.len; i++)
 		{
 			wv_box* child = box->children.p[i];
-			if (!wv_box_is_text(child) || child->element->parent != e)
+			if (is_text_item(box, child))
 			{
-				continue;
+				child->css = wv_anonymous_style(box->doc, e->css, WV_DISPLAY_BLOCK);
+				if (restyle_text(child, e, fonts) || change == WV_CHANGE_LAYOUT)
+				{
+					wv_box_mark_dirty(child);
+					resized = true;
+				}
 			}
-			child->css = wv_anonymous_style(box->doc, e->css, WV_DISPLAY_INLINE);
-			if (!fonts)
-			{
-				continue;
-			}
-			const wv_size before = child->size;
-			wv_box_init_text(child);
-			resized = resized || child->size.width != before.width || child->size.height != before.height;
 		}
 		if (change == WV_CHANGE_LAYOUT || resized)
 		{

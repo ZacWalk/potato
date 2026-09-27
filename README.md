@@ -3,24 +3,27 @@
 [![Build](https://github.com/ZacWalk/potato/actions/workflows/build.yml/badge.svg)](https://github.com/ZacWalk/potato/actions/workflows/build.yml)
 
 A C17 sample browser for Windows, Linux and macOS. Potato demonstrates libdesktop's views and agent mode with an
-HTML and CSS engine written from scratch. It can display Wikipedia and local HTML files, but does not run JavaScript
-and is not a replacement for a general-purpose browser.
-
-The desktop build requires a [sibling C17 libdesktop checkout](#building). The standalone engine does not need
-libdesktop.
+HTML and CSS engine written from scratch. Wikipedia, BBC News, Google's search page and diffractor.com are readable
+and recognisable in it, as are local HTML files. It does not run JavaScript and is not a replacement for a
+general-purpose browser: see its [limitations](#limitations).
 
 ![Potato's start page in Light appearance](potato.png)
+
+![Wikipedia's article on the potato, drawn by Potato](potato-wikipedia.png)
+
+*[Potato](https://en.wikipedia.org/wiki/Potato) on Wikipedia, text under
+[CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/); photo by Scott Bauer, USDA ARS, public domain.*
 
 ## What is in the box
 
 A reusable engine and the browser that drives it, with no third-party HTML or CSS library:
 
-- **`webvis` (`src/wv.h`)** — a standalone static library on `dd.h` that parses HTML and CSS, lays out pages and
-  records what to paint. The host supplies fonts, drawing and resources; layout needs no window
-  ([design](docs/design.md)).
-- **`potato` (`src/pt_*.c`, `src/pt.h`)** — the browser: the window, views, history, painting through libdesktop's
-  draw lists and loading through its asynchronous HTTP services, with the symbols of the Fluent UI System Icons it
-  embeds (MIT, from [Microsoft](https://github.com/microsoft/fluentui-system-icons)).
+- **`webvis` (`src/wv.h`)** — a standalone static library on `dd.h` that parses HTML and CSS, lays out pages (blocks,
+  floats, tables, flex and grid) and records what to paint, with linear gradients, masks, rounded corners and form
+  controls. The host supplies fonts, drawing and resources; layout needs no window ([design](docs/design.md)).
+- **`potato` (`src/pt_*.c`, `src/pt.h`)** — the browser: the window, views, history, painting through libdesktop's draw
+  lists, loading through its asynchronous HTTP services and its own SVG pictures, with the symbols of the Fluent UI
+  System Icons it embeds (MIT, from [Microsoft](https://github.com/microsoft/fluentui-system-icons)).
 - **MCP** — `-mcp` opens a headless browser session that can navigate, read page text and headings, and follow
   links. Opening web URLs requires the network permission ([MCP setup and tools](docs/mcp.md)).
 
@@ -70,32 +73,32 @@ case of A to Z. Full screen hides the title bar until `F11` brings it back.
 
 The engine does not support:
 
-- in CSS Grid, named lines, column-first and dense auto-placement, subgrid, `auto-fill` and `auto-fit` (taken as
-  one repetition) and aligning the tracks in the container;
-- `min()`, `max()`, `clamp()` and `light-dark()`: a value using one falls back to the property's default;
+- JavaScript, so a page shows what it is without it: no menus that open, and no content a script would fetch;
+- web fonts: text is in the system font nearest the one asked for;
+- in CSS Grid, named lines, column-first and dense auto-placement, and subgrid;
+- `transform`, `clip-path`, `aspect-ratio`, `color-mix()`, `@layer` and `@container`;
+- radial and conic gradients, and every layer of a background but the first gradient or image;
 - multi-column layout, so a long reference list is one column;
 - `counter()` in generated content (ordered lists are numbered);
-- `margin-inline`, `row-gap` and `column-gap` in a flex container, `object-fit` and `min-width: fit-content`;
+- the widths `fit-content`, `min-content` and `max-content`;
 - `vertical-align: sub` and `super`: `<sub>` and `<sup>` sit on the baseline at their smaller size;
-- quirks mode: `<center>` centres text but not a table, and a table inside it keeps the centred text;
-- SVG: an SVG image is a plain frame of its size, and as a CSS background not drawn at all;
-- `background-repeat`: a background image is drawn once, never repeated across its box;
-- masks: an element painted through `mask-image` shows no background at all;
+- quirks mode;
+- in SVG, text, references to another file, and the page's CSS rules; a gradient is one colour, its stops' mean;
 - video and audio: a `<video>` shows its poster frame;
 - CSS numbers with an exponent (`1e3px`) or an unknown unit, and a `calc()` that uses one: the value falls back to the
   property's default;
-- a column flex item's automatic minimum height (`min-height: auto`);
 - HTML's adoption agency algorithm: a misnested formatting tag such as `<b><p></b></p>` is not repaired, and a stray
   `</p>` makes no empty paragraph;
-- named character references without a `;`: any name in the table decodes, where HTML decodes only the legacy names, and
-  this holds in attribute values too.
+- named character references without a `;`: any name in the table decodes, where HTML decodes only the legacy names;
+- a grid of more than 1000 rows or columns, a table whose spans cover more than a million cells, and at-rules nested
+  more than 32 deep.
 
 A page is drawn before its external stylesheets arrive and again after, so it flashes unstyled while they load.
 
 The browser:
 
 - displays only HTML and plain text; any other content type, an image or a PDF, is parsed as HTML;
-- draws no form controls, though they take up space, and submits no form;
+- draws form controls but takes no typing or clicks in them, and submits no form;
 - sends no cookie a page sets with its stylesheets and images;
 - has no progress indicator and no Stop button (the keyboard's Browser Stop key cancels a load), and keeps the
   old page on screen until the new one arrives;
@@ -107,9 +110,9 @@ The browser:
 
 ## Building
 
-Place a C17 [libdesktop](../libdesktop/README.md) checkout at `..\libdesktop` beside Potato before building the
-desktop browser: the commit pinned in `cmake/dd-dependencies.json` lacks libdesktop's C API, so CMake stops without
-the sibling checkout. Use `POTATO_BUILD_APP=OFF` to build the engine alone.
+The browser builds the [libdesktop](../libdesktop/README.md) checkout at `..\libdesktop` where there is one, and
+otherwise downloads the commit pinned in `cmake/dd-dependencies.json`. `POTATO_BUILD_APP=OFF` builds the engine
+alone, without libdesktop.
 
 On Windows, Visual Studio with the desktop development workload (`Microsoft.VisualStudio.Workload.NativeDesktop`);
 `dd.ps1` finds it with vswhere and uses its compiler, CMake and Ninja:
@@ -169,7 +172,7 @@ under X11 (Wayland takes it from a desktop launcher, which Potato does not insta
 writing; `--output tmp\icon-128.png --size 128` exports a size. It needs only Python 3.9 and the vendored
 `tools\iconlib.py`.
 
-### Screenshot
+### Screenshots
 
 From the repository root, capture `potato.png` offscreen using the built-in start page and Light appearance.
 No network permission is needed:
@@ -178,6 +181,15 @@ No network permission is needed:
 python ..\libdesktop\tools\mcp_client.py --exe Exe\potato-64.exe `
   --args res://test.htm --allow write,capture --size 1600x800 --call wait_until_idle `
   --call run_command command=theme_light --call screenshot path=potato.png
+```
+
+`potato-wikipedia.png` is the live article, so it needs the network permission:
+
+```powershell
+python ..\libdesktop\tools\mcp_client.py --exe Exe\potato-64.exe `
+  --args https://en.wikipedia.org/wiki/Potato --allow write,capture,network --size 1600x1000 `
+  --call wait_until_idle --call run_command command=theme_light --call wait_until_idle `
+  --call screenshot path=potato-wikipedia.png
 ```
 
 ## Documentation

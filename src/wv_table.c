@@ -3,6 +3,8 @@
 
 #include "wv_internal.h"
 
+#include <math.h>
+
 static wv_table_cell empty_cell(void)
 {
 	wv_table_cell c;
@@ -37,6 +39,7 @@ static void grid_clear(wv_table_grid* g)
 	g->cells.len = 0;
 	g->columns.len = 0;
 	g->rows.len = 0;
+	g->row_span_ends.len = 0;
 }
 
 static void grid_begin_row(wv_table_grid* g, dd_arena* a, wv_box* row)
@@ -51,23 +54,43 @@ static void grid_begin_row(wv_table_grid* g, dd_arena* a, wv_box* row)
 
 static bool grid_is_rowspanned(const wv_table_grid* g, int r, int c)
 {
-	for (int row = r - 1; row >= 0; row--)
-	{
-		const wv_table_cell_row* cells = &g->cells.p[row];
-		if (c < (int)cells->len && cells->p[c].rowspan > 1 && cells->p[c].rowspan >= r - row + 1)
-		{
-			return true;
-		}
-	}
-	return false;
+	return c < (int)g->row_span_ends.len && g->row_span_ends.p[c] > r;
 }
 
-/* A span is clamped as HTML clamps it, so a huge value cannot make the grid grow without bound. */
+/* The columns start to end are taken by a cell of the rows above until row `until`. */
+static void grid_span_rows(wv_table_grid* g, dd_arena* a, int start, int end, int until)
+{
+	while ((int)g->row_span_ends.len < end)
+	{
+		if (!WV_PUSH(a, &g->row_span_ends, 0))
+		{
+			return;
+		}
+	}
+	for (int c = start; c < end; c++)
+	{
+		g->row_span_ends.p[c] = wv_max(g->row_span_ends.p[c], until);
+	}
+}
+
+/* A span is clamped as HTML clamps it. Rows of wide spans still multiply, so the empty places a document's grids hold,
+   for what spans cover and short rows lack, are counted too. */
 enum
 {
 	WV_TABLE_MAX_COLSPAN = 1000,
 	WV_TABLE_MAX_ROWSPAN = 65534,
+	WV_TABLE_MAX_EMPTY = 1000000,
 };
+
+static bool push_empty(wv_document* doc, wv_table_cell_row* row)
+{
+	if (doc->empty_cells >= WV_TABLE_MAX_EMPTY || !WV_PUSH(&doc->boxes, row, empty_cell()))
+	{
+		return false;
+	}
+	++doc->empty_cells;
+	return true;
+}
 
 static int span_attr(const wv_box* el, const char* name, int max)
 {
@@ -75,7 +98,7 @@ static int span_attr(const wv_box* el, const char* name, int max)
 	return (int)(v < 1 ? 1 : v > max ? max : v);
 }
 
-static void grid_add_cell(wv_table_grid* g, dd_arena* a, wv_box* el)
+static void grid_add_cell(wv_table_grid* g, wv_document* doc, wv_box* el)
 {
 	if (!g->cells.len)
 	{
@@ -90,37 +113,55 @@ static void grid_add_cell(wv_table_grid* g, dd_arena* a, wv_box* el)
 	wv_table_cell_row* back = &WV_BACK(&g->cells);
 	while (grid_is_rowspanned(g, (int)g->cells.len - 1, (int)back->len))
 	{
-		if (!WV_PUSH(a, back, empty_cell()))
+		if (!push_empty(doc, back))
 		{
-			return;
+			break;
 		}
 	}
-	(void)WV_PUSH(a, back, cell);
-	for (int i = 1; i < cell.colspan; i++)
+	const uint32_t at = back->len;
+	if (!WV_PUSH(&doc->boxes, back, cell))
 	{
-		(void)WV_PUSH(a, back, empty_cell());
+		return;
+	}
+	int covered = 1;
+	while (covered < cell.colspan && push_empty(doc, back))
+	{
+		++covered;
+	}
+	back->p[at].colspan = covered;
+	if (cell.rowspan > 1)
+	{
+		grid_span_rows(g, &doc->boxes, (int)at, (int)at + covered, (int)g->cells.len - 1 + cell.rowspan);
 	}
 }
 
-static void grid_finish(wv_table_grid* g, dd_arena* a)
+static void grid_finish(wv_table_grid* g, wv_document* doc)
 {
+	dd_arena* a = &doc->boxes;
 	g->rows_count = (int)g->cells.len;
 	g->cols_count = 0;
+	int64_t room = WV_TABLE_MAX_EMPTY - doc->empty_cells;
 	for (uint32_t i = 0; i < g->cells.len; i++)
 	{
 		g->cols_count = wv_max(g->cols_count, (int)g->cells.p[i].len);
+		room += g->cells.p[i].len;
+	}
+	/* Only as many columns as every row can be filled to, so a table too large loses columns, not all it holds. */
+	if (g->cells.len && (int64_t)g->cols_count * g->cells.len > room)
+	{
+		g->cols_count = wv_max((int)(room / g->cells.len), 1);
 	}
 	for (uint32_t i = 0; i < g->cells.len; i++)
 	{
 		while ((int)g->cells.p[i].len < g->cols_count)
 		{
-			if (!WV_PUSH(a, &g->cells.p[i], empty_cell()))
+			if (!push_empty(doc, &g->cells.p[i]))
 			{
 				break;
 			}
 		}
 	}
-	/* What the arena refused, the grid does without. */
+	/* What was refused, the grid does without. */
 	for (uint32_t i = 0; i < g->cells.len; i++)
 	{
 		g->cols_count = wv_min(g->cols_count, (int)g->cells.p[i].len);
@@ -190,7 +231,6 @@ void wv_box_init_table(wv_box* b)
 	{
 		return;
 	}
-	dd_arena* a = &b->doc->boxes;
 	dd_arena* scratch = &b->doc->scratch;
 	const dd_arena_mark mark = dd_arena_save(scratch);
 	grid_clear(g);
@@ -199,15 +239,15 @@ void wv_box_init_table(wv_box* b)
 	wv_box_iter_init(&row_iter, b, wv_box_pick_row_group, wv_box_pick_row, scratch);
 	for (wv_box* row = wv_box_iter_next(&row_iter, false); row; row = wv_box_iter_next(&row_iter, false))
 	{
-		grid_begin_row(g, a, row);
+		grid_begin_row(g, &b->doc->boxes, row);
 		wv_box_iter cell_iter;
 		wv_box_iter_init(&cell_iter, row, wv_box_pick_row_group, wv_box_pick_cell, scratch);
 		for (wv_box* cell = wv_box_iter_next(&cell_iter, true); cell; cell = wv_box_iter_next(&cell_iter, false))
 		{
-			grid_add_cell(g, a, cell);
+			grid_add_cell(g, b->doc, cell);
 		}
 	}
-	grid_finish(g, a);
+	grid_finish(g, b->doc);
 	dd_arena_restore(scratch, mark);
 }
 
@@ -234,7 +274,7 @@ static void distribute_field(wv_table_grid* g, int width, int start, int end, co
 	{
 		return;
 	}
-	int cols_width = 0;
+	int64_t cols_width = 0;
 	for (int col = start; col <= end; col++)
 	{
 		cols_width += g->columns.p[col].max_width;
@@ -248,11 +288,13 @@ static void distribute_field(wv_table_grid* g, int width, int start, int end, co
 			add = wv_round_f((float)width * ((float)g->columns.p[col].max_width / (float)cols_width));
 		}
 		added_width += add;
-		*column_field_of(&g->columns.p[col], field) += add;
+		int* to = column_field_of(&g->columns.p[col], field);
+		*to = wv_px_add(*to, add);
 	}
 	if (added_width < width)
 	{
-		*column_field_of(&g->columns.p[start], field) += width - added_width;
+		int* to = column_field_of(&g->columns.p[start], field);
+		*to = wv_px_add(*to, width - added_width);
 	}
 }
 
@@ -287,7 +329,7 @@ static void distribute_width(wv_table_grid* g, dd_arena* scratch, int width, int
 		int added_width = 0;
 		if (cols.len)
 		{
-			int cols_width = 0;
+			int64_t cols_width = 0;
 			for (uint32_t i = 0; i < cols.len; i++)
 			{
 				cols_width += cols.p[i]->max_width - cols.p[i]->min_width;
@@ -301,7 +343,7 @@ static void distribute_width(wv_table_grid* g, dd_arena* scratch, int width, int
 					                           ((float)(c->max_width - c->min_width) / (float)cols_width));
 					if (c->width + add >= c->min_width)
 					{
-						c->width += add;
+						c->width = wv_px_add(c->width, add);
 						added_width += add;
 					}
 					else
@@ -313,13 +355,13 @@ static void distribute_width(wv_table_grid* g, dd_arena* scratch, int width, int
 				}
 				if (added_width < width && step)
 				{
-					cols.p[0]->width += width - added_width;
+					cols.p[0]->width = wv_px_add(cols.p[0]->width, width - added_width);
 					added_width = width;
 				}
 			}
 			else
 			{
-				WV_BACK(&cols)->width += width;
+				WV_BACK(&cols)->width = wv_px_add(WV_BACK(&cols)->width, width);
 				added_width = width;
 			}
 		}
@@ -333,15 +375,55 @@ static void distribute_width(wv_table_grid* g, dd_arena* scratch, int width, int
 	dd_arena_restore(scratch, mark);
 }
 
+/* The width at which every column in percent, and the others in what those leave, has the room its content asks for:
+   a table without a width of its own is no wider. */
+static int percent_table_width(const wv_table_grid* g, int block_width)
+{
+	double percent = 0;
+	double needed = 0;
+	double rest = 0;
+	for (int col = 0; col < g->cols_count; col++)
+	{
+		const wv_table_column* c = &g->columns.p[col];
+		const double share = is_percent_col(c) ? (double)wv_length_val(&c->css_width) : 0.0;
+		if (share > 0.0)
+		{
+			percent += share;
+			needed = fmax(needed, c->max_width * 100.0 / share);
+		}
+		else
+		{
+			rest += wv_length_is_predefined(&c->css_width)
+			            ? c->max_width
+			            : wv_max(wv_length_size(&c->css_width, block_width), c->min_width);
+		}
+	}
+	if (percent == 0.0 || (percent >= 100.0 && rest > 0.0))
+	{
+		return block_width;
+	}
+	if (rest > 0.0)
+	{
+		needed = fmax(needed, rest * 100.0 / (100.0 - percent));
+	}
+	return wv_min(block_width, wv_px_d(ceil(needed)));
+}
+
 static int calc_table_width(wv_table_grid* g, dd_arena* scratch, int block_width, bool is_auto)
 {
+	if (is_auto)
+	{
+		block_width = percent_table_width(g, block_width);
+	}
 	int cur_width = 0;
 	int max_w = 0;
 	int min_w = 0;
+	bool any_percent = false;
 
 	for (int col = 0; col < g->cols_count; col++)
 	{
 		wv_table_column* c = &g->columns.p[col];
+		any_percent = any_percent || is_percent_col(c);
 		if (!wv_length_is_predefined(&c->css_width))
 		{
 			c->width = wv_max(wv_length_size(&c->css_width, block_width), c->min_width);
@@ -349,10 +431,10 @@ static int calc_table_width(wv_table_grid* g, dd_arena* scratch, int block_width
 		else
 		{
 			c->width = c->min_width;
-			max_w += c->max_width;
-			min_w += c->min_width;
+			max_w = wv_px_add(max_w, c->max_width);
+			min_w = wv_px_add(min_w, c->min_width);
 		}
-		cur_width += c->width;
+		cur_width = wv_px_add(cur_width, c->width);
 	}
 
 	if (cur_width == block_width)
@@ -372,9 +454,9 @@ static int calc_table_width(wv_table_grid* g, dd_arena* scratch, int block_width
 				{
 					c->width = c->max_width;
 				}
-				cur_width += c->width;
+				cur_width = wv_px_add(cur_width, c->width);
 			}
-			if (cur_width == block_width || is_auto)
+			if (cur_width == block_width || (is_auto && !any_percent))
 			{
 				return cur_width;
 			}
@@ -383,7 +465,7 @@ static int calc_table_width(wv_table_grid* g, dd_arena* scratch, int block_width
 		cur_width = 0;
 		for (int col = 0; col < g->cols_count; col++)
 		{
-			cur_width += g->columns.p[col].width;
+			cur_width = wv_px_add(cur_width, g->columns.p[col].width);
 		}
 		return cur_width;
 	}
@@ -410,7 +492,7 @@ static int calc_table_width(wv_table_grid* g, dd_arena* scratch, int block_width
 			}
 			else
 			{
-				fixed_width += pinned[col] ? c->min_width : c->width;
+				fixed_width = wv_px_add(fixed_width, pinned[col] ? c->min_width : c->width);
 			}
 		}
 		const float scale = percent > 0.0f ? 100.0f / percent : 0.0f;
@@ -436,7 +518,7 @@ static int calc_table_width(wv_table_grid* g, dd_arena* scratch, int block_width
 			{
 				c->width = c->min_width;
 			}
-			cur_width += c->width;
+			cur_width = wv_px_add(cur_width, c->width);
 		}
 		if (!changed)
 		{
@@ -459,8 +541,8 @@ static void calc_horizontal_positions(wv_table_grid* g, wv_margins table_borders
 		{
 			wv_table_column* c = &g->columns.p[i];
 			c->left = left;
-			c->right = c->left + c->width;
-			left = c->right + bdr_space_x;
+			c->right = wv_px_add(c->left, c->width);
+			left = wv_px_add(c->right, bdr_space_x);
 		}
 		break;
 	case WV_BORDER_COLLAPSE_COLLAPSE:
@@ -476,7 +558,7 @@ static void calc_horizontal_positions(wv_table_grid* g, wv_margins table_borders
 				left -= wv_min(g->columns.p[i - 1].border_right, c->border_left);
 			}
 			c->left = left;
-			c->right = c->left + c->width;
+			c->right = wv_px_add(c->left, c->width);
 			left = c->right;
 		}
 		break;
@@ -494,8 +576,8 @@ static void calc_vertical_positions(wv_table_grid* g, wv_margins table_borders, 
 		{
 			wv_table_row* r = &g->rows.p[i];
 			r->top = top;
-			r->bottom = r->top + r->height;
-			top = r->bottom + bdr_space_y;
+			r->bottom = wv_px_add(r->top, r->height);
+			top = wv_px_add(r->bottom, bdr_space_y);
 		}
 		break;
 	case WV_BORDER_COLLAPSE_COLLAPSE:
@@ -511,7 +593,7 @@ static void calc_vertical_positions(wv_table_grid* g, wv_margins table_borders, 
 				top -= wv_min(g->rows.p[i - 1].border_bottom, r->border_top);
 			}
 			r->top = top;
-			r->bottom = r->top + r->height;
+			r->bottom = wv_px_add(r->top, r->height);
 			top = r->bottom;
 		}
 		break;
@@ -572,7 +654,7 @@ int wv_box_layout_table(wv_box* b, int x, int y, int max_width)
 	int table_width_spacing = 0;
 	if (collapse == WV_BORDER_COLLAPSE_SEPARATE)
 	{
-		table_width_spacing = cs->border_spacing_x * (cols + 1);
+		table_width_spacing = wv_px_gaps(cs->border_spacing_x, cols + 1);
 	}
 	else
 	{
@@ -624,8 +706,15 @@ int wv_box_layout_table(wv_box* b, int x, int y, int max_width)
 				}
 				else
 				{
+					/* Never under a pixel, so tables within tables ask each other for the same few widths. */
+					const int room = wv_max(1, max_width - table_width_spacing);
 					cell->min_width = wv_box_measure(cell->el, 1);
-					cell->max_width = wv_box_render(cell->el, 0, 0, max_width - table_width_spacing, false);
+					cell->max_width = wv_box_measure(cell->el, room);
+					/* Known without laying it out, it is as some other width left it. */
+					if (!cell->el->cache || cell->el->cache->memo.max_width != room)
+					{
+						cell->el->pos.width = -1;
+					}
 				}
 			}
 		}
@@ -665,8 +754,8 @@ int wv_box_layout_table(wv_box* b, int x, int y, int max_width)
 			{
 				if (col2 < cols)
 				{
-					max_total_width += g->columns.p[col2].max_width;
-					min_total_width += g->columns.p[col2].min_width;
+					max_total_width = wv_px_add(max_total_width, g->columns.p[col2].max_width);
+					min_total_width = wv_px_add(min_total_width, g->columns.p[col2].min_width);
 				}
 			}
 			if (min_total_width < cell->min_width)
@@ -686,7 +775,7 @@ int wv_box_layout_table(wv_box* b, int x, int y, int max_width)
 	   containing block, max(MAX, CAPMIN). */
 	int table_width = block_width_set ? calc_table_width(g, scratch, block_width - table_width_spacing, false)
 	                                  : calc_table_width(g, scratch, max_width - table_width_spacing, true);
-	table_width += table_width_spacing;
+	table_width = wv_px_add(table_width, table_width_spacing);
 	calc_horizontal_positions(g, b->borders, collapse, cs->border_spacing_x);
 
 	bool row_span_found = false;
@@ -751,11 +840,11 @@ int wv_box_layout_table(wv_box* b, int x, int y, int max_width)
 					int h = 0;
 					for (int i = row; i <= span_row; i++)
 					{
-						h += g->rows.p[i].height;
+						h = wv_px_add(h, g->rows.p[i].height);
 					}
 					if (h < wv_box_height(cell->el))
 					{
-						g->rows.p[span_row].height += wv_box_height(cell->el) - h;
+						g->rows.p[span_row].height = wv_px_add(g->rows.p[span_row].height, wv_box_height(cell->el) - h);
 					}
 				}
 			}
@@ -797,7 +886,7 @@ int wv_box_layout_table(wv_box* b, int x, int y, int max_width)
 	}
 	else
 	{
-		table_height += cs->border_spacing_y;
+		table_height = wv_px_add(table_height, cs->border_spacing_y);
 	}
 
 	b->pos.width = table_width;

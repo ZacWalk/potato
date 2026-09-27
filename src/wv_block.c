@@ -5,29 +5,39 @@
 #include "wv_internal.h"
 
 static int layout_block(wv_box* b, int x, int y, int max_width, bool second_pass);
-static int layout_image(wv_box* b, int x, int y, int max_width);
-static int layout_svg(wv_box* b, int x, int y, int max_width);
+static int layout_replaced(wv_box* b, int x, int y, int max_width);
 static void place_marker(wv_box* b);
 
 static void remember_width(wv_box* b, int available, int width)
 {
 	const int epoch = b->doc->layout_epoch;
 	wv_measured_width* measured = b->cache->measured;
-	if (measured[0].epoch == epoch && measured[0].available == available)
+	int at = 0;
+	while (at < WV_MEASURED_WIDTHS - 1 && (measured[at].epoch != epoch || measured[at].available != available))
 	{
-		measured[0].width = width;
-		return;
+		++at;
 	}
-	measured[1] = measured[0];
+	for (; at > 0; at--)
+	{
+		measured[at] = measured[at - 1];
+	}
 	measured[0].epoch = epoch;
 	measured[0].available = available;
 	measured[0].width = width;
 }
 
+/* The height a percentage of it or of its container's is of, or -1: what a layout reads from above besides a width. */
+static int definite_height(const wv_box* b)
+{
+	int height = 0;
+	const bool depends = b->has_given_height || wv_length_has_percent(&b->css->height);
+	return depends && wv_box_get_predefined_height(b, &height) ? height : -1;
+}
+
 /* Lays this box out at (x, y) in its parent's content box, no wider than max_width, and returns the width it
    takes: its margin box's. The formatting context its display gives decides how; a second pass is a
    shrink-to-fit box laid out again at the width the first found. */
-int wv_box_render(wv_box* b, int x, int y, int max_width, bool second_pass)
+static int render_box(wv_box* b, int x, int y, int max_width, bool second_pass, int given)
 {
 	if (wv_box_is_text(b))
 	{
@@ -41,8 +51,10 @@ int wv_box_render(wv_box* b, int x, int y, int max_width, bool second_pass)
 	   to where it is asked to be now. */
 	const int epoch = doc->layout_epoch;
 	const bool contained = wv_box_is_floats_holder(b);
-	if (contained && b->cache && b->cache->memo.epoch == epoch && b->cache->memo.max_width == max_width &&
-	    b->cache->memo.second_pass == second_pass)
+	const int definite = contained ? definite_height(b) : -1;
+	if (contained && b->cache && b->cache->memo.epoch == epoch && b->cache->memo.definite_height == definite &&
+	    b->cache->memo.max_width == max_width && b->cache->memo.second_pass == second_pass &&
+	    b->cache->memo.given_width == given)
 	{
 		const wv_layout_memo* memo = &b->cache->memo;
 		b->pos = memo->pos;
@@ -51,23 +63,21 @@ int wv_box_render(wv_box* b, int x, int y, int max_width, bool second_pass)
 		b->margins = memo->margin;
 		b->padding = memo->padding;
 		b->borders = memo->border;
+		b->given_width = given;
 		++doc->layout_counts.reused;
 		return memo->width;
 	}
 
 	++doc->layout_counts.laid_out;
+	b->given_width = given;
 	int width = 0;
 	if (b->css->display == WV_DISPLAY_TABLE)
 	{
 		width = wv_box_layout_table(b, x, y, max_width);
 	}
-	else if (b->type == WV_EL_IMAGE)
+	else if (wv_box_is_replaced(b))
 	{
-		width = layout_image(b, x, y, max_width);
-	}
-	else if (b->type == WV_EL_SVG)
-	{
-		width = layout_svg(b, x, y, max_width);
+		width = layout_replaced(b, x, y, max_width);
 	}
 	else if (b->css->display == WV_DISPLAY_FLEX || b->css->display == WV_DISPLAY_INLINE_FLEX)
 	{
@@ -86,8 +96,11 @@ int wv_box_render(wv_box* b, int x, int y, int max_width, bool second_pass)
 			if (b->cache)
 			{
 				b->cache->memo.epoch = -1;
-				b->cache->measured[0].epoch = -1;
-				b->cache->measured[1].epoch = -1;
+				for (int i = 0; i < WV_MEASURED_WIDTHS; i++)
+				{
+					b->cache->measured[i].epoch = -1;
+				}
+				b->cache->row_item.epoch = -1;
 			}
 		}
 		if (b->cache)
@@ -98,12 +111,14 @@ int wv_box_render(wv_box* b, int x, int y, int max_width, bool second_pass)
 			memo->y = y;
 			memo->max_width = max_width;
 			memo->second_pass = second_pass;
+			memo->given_width = given;
+			memo->definite_height = definite;
 			memo->width = width;
 			memo->pos = b->pos;
 			memo->margin = b->margins;
 			memo->padding = b->padding;
 			memo->border = b->borders;
-			if (!second_pass)
+			if (!second_pass && given < 0)
 			{
 				remember_width(b, max_width, width);
 			}
@@ -116,12 +131,22 @@ int wv_box_render(wv_box* b, int x, int y, int max_width, bool second_pass)
 	return width;
 }
 
+int wv_box_render(wv_box* b, int x, int y, int max_width, bool second_pass)
+{
+	return render_box(b, x, y, max_width, second_pass, -1);
+}
+
+int wv_box_render_given(wv_box* b, int x, int y, int max_width, int given)
+{
+	return render_box(b, x, y, max_width, false, given);
+}
+
 int wv_box_measure(wv_box* b, int available)
 {
 	const int epoch = b->doc->layout_epoch;
 	if (b->cache)
 	{
-		for (int i = 0; i < 2; i++)
+		for (int i = 0; i < WV_MEASURED_WIDTHS; i++)
 		{
 			const wv_measured_width* measured = &b->cache->measured[i];
 			if (measured->epoch == epoch && measured->available == available)
@@ -206,7 +231,16 @@ static int layout_block(wv_box* b, int x, int y, int max_width, bool second_pass
 	int ret_width = 0;
 	bool block_width_set = false;
 
-	if (cs->display != WV_DISPLAY_TABLE_CELL && !wv_length_is_predefined(&cs->width))
+	const bool given = b->given_width >= 0;
+	/* With no width to be a percentage of, as when it is measured, a percentage is as good as none. */
+	const bool measuring = max_width <= 0;
+	if (given)
+	{
+		ret_width = max_width = b->given_width;
+		block_width_set = true;
+	}
+	else if (cs->display != WV_DISPLAY_TABLE_CELL && !wv_length_is_predefined(&cs->width) &&
+	         !(measuring && wv_length_has_percent(&cs->width)))
 	{
 		int w = wv_box_calc_width(b, parent_width);
 		if (cs->box_sizing == WV_BOX_SIZING_BORDER_BOX)
@@ -222,7 +256,7 @@ static int layout_block(wv_box* b, int x, int y, int max_width, bool second_pass
 	}
 
 	/* max-width */
-	if (!wv_length_is_predefined(&cs->max_width))
+	if (!given && !wv_length_is_predefined(&cs->max_width) && !(measuring && wv_length_has_percent(&cs->max_width)))
 	{
 		int mw = wv_length_size(&cs->max_width, parent_width);
 		if (cs->box_sizing == WV_BOX_SIZING_BORDER_BOX)
@@ -233,6 +267,11 @@ static int layout_block(wv_box* b, int x, int y, int max_width, bool second_pass
 		{
 			max_width = mw;
 		}
+	}
+	const int min_width = given ? 0 : content_size(b, wv_length_size(&cs->min_width, parent_width), false);
+	if (max_width > 0 && min_width > max_width)
+	{
+		max_width = min_width;
 	}
 
 	b->floats_left.len = 0;
@@ -247,7 +286,10 @@ static int layout_block(wv_box* b, int x, int y, int max_width, bool second_pass
 	if (cs->grid_container)
 	{
 		/* A grid places its items in its own tracks rather than in line and block boxes. */
-		ret_width = wv_max(ret_width, wv_box_layout_grid(b, max_width));
+		const bool fits = !block_width_set && !second_pass && max_width > 0 &&
+		                  (cs->display == WV_DISPLAY_INLINE_BLOCK || cs->float_side != WV_FLOAT_NONE ||
+		                   cs->position == WV_ELEMENT_POSITION_ABSOLUTE || cs->position == WV_ELEMENT_POSITION_FIXED);
+		ret_width = wv_max(ret_width, wv_box_layout_grid(b, max_width, fits));
 	}
 	else
 	{
@@ -349,15 +391,6 @@ static int layout_block(wv_box* b, int x, int y, int max_width, bool second_pass
 		b->pos.height = max_height;
 	}
 
-	int min_width = wv_length_size(&cs->min_width, parent_width);
-	if (min_width != 0 && cs->box_sizing == WV_BOX_SIZING_BORDER_BOX)
-	{
-		min_width -= edges_x(b);
-		if (min_width < 0)
-		{
-			min_width = 0;
-		}
-	}
 	if (min_width != 0)
 	{
 		if (min_width > b->pos.width)
@@ -373,7 +406,7 @@ static int layout_block(wv_box* b, int x, int y, int max_width, bool second_pass
 	ret_width += wv_box_cm_left(b) + wv_box_cm_right(b);
 
 	/* Laid out again at the width it found. */
-	if (ret_width < max_width && !second_pass && b->parent)
+	if (ret_width < max_width + wv_box_cm_left(b) + wv_box_cm_right(b) && !second_pass && b->parent)
 	{
 		if (cs->display == WV_DISPLAY_INLINE_BLOCK || b->type == WV_EL_TABLE_WRAPPER ||
 		    (wv_length_is_predefined(&cs->width) &&
@@ -403,18 +436,42 @@ static int scaled(int by, int num, int den)
 	return (int)((float)by * (float)num / (float)den);
 }
 
-static int layout_image(wv_box* b, int x, int y, int max_width)
+wv_size wv_svg_natural_size(const char* viewbox)
 {
-	const wv_computed* cs = b->css;
-	const int parent_width = max_width;
+	const wv_size icon = {24, 24};
+	const size_t len = strlen(viewbox);
+	float side[4] = {0};
+	size_t pos = 0;
+	for (int i = 0; i < 4; i++)
+	{
+		while (pos < len && (wv_is_space(viewbox[pos]) || viewbox[pos] == ','))
+		{
+			pos++;
+		}
+		if (!wv_css_scan_number(viewbox, len, &pos, &side[i]))
+		{
+			return icon;
+		}
+	}
+	if (!(side[2] > 0.0f) || !(side[3] > 0.0f))
+	{
+		return icon;
+	}
+	const wv_size shaped = {icon.width, wv_max(1, wv_px_d((double)icon.width * (double)side[3] / (double)side[2]))};
+	return shaped;
+}
 
-	/* The margins as they were before a collapse. */
-	b->margins.top = wv_length_calc_percent(&cs->margins.top, 0);
-	b->margins.bottom = wv_length_calc_percent(&cs->margins.bottom, 0);
-
-	b->pos.x = x;
-	b->pos.y = y;
-
+/* The size a picture or drawing has without CSS. */
+static wv_size natural_size(const wv_box* b)
+{
+	if (b->type == WV_EL_SVG)
+	{
+		return wv_svg_natural_size(wv_box_attr(b, "viewbox", wv_empty));
+	}
+	if (b->type == WV_EL_FIELD)
+	{
+		return wv_field_natural_size(b);
+	}
 	wv_size sz = wv_image_size(wv_doc_find_image(b->doc, wv_box_image_src(b), NULL));
 	if (sz.width <= 0 || sz.height <= 0)
 	{
@@ -428,132 +485,88 @@ static int layout_image(wv_box* b, int x, int y, int max_width)
 			sz.height = attr_height;
 		}
 	}
-
-	b->pos.width = sz.width;
-	b->pos.height = sz.height;
-
-	const bool auto_height = wv_length_is_predefined(&cs->height);
-	const bool auto_width = wv_length_is_predefined(&cs->width);
-	if (auto_height && auto_width)
-	{
-		b->pos.height = sz.height;
-		b->pos.width = sz.width;
-
-		if (!wv_length_is_predefined(&cs->max_width))
-		{
-			const int width_limit = wv_length_size(&cs->max_width, parent_width);
-			if (b->pos.width > width_limit)
-			{
-				b->pos.width = width_limit;
-			}
-			b->pos.height = sz.width ? scaled(b->pos.width, sz.height, sz.width) : sz.height;
-		}
-
-		if (!wv_length_is_predefined(&cs->max_height))
-		{
-			int max_height = 0;
-			if (wv_box_height_limit(b, &cs->max_height, &max_height) && b->pos.height > max_height)
-			{
-				b->pos.height = max_height;
-			}
-			b->pos.width = sz.height ? scaled(b->pos.height, sz.width, sz.height) : sz.width;
-		}
-	}
-	else if (!auto_height && auto_width)
-	{
-		b->pos.height = (int)wv_length_val(&cs->height);
-
-		if (!wv_length_is_predefined(&cs->max_height))
-		{
-			int max_height = 0;
-			if (wv_box_height_limit(b, &cs->max_height, &max_height) && b->pos.height > max_height)
-			{
-				b->pos.height = max_height;
-			}
-		}
-		b->pos.width = sz.height ? scaled(b->pos.height, sz.width, sz.height) : sz.width;
-	}
-	else if (auto_height && !auto_width)
-	{
-		b->pos.width = wv_length_size(&cs->width, parent_width);
-
-		if (!wv_length_is_predefined(&cs->max_width))
-		{
-			const int width_limit = wv_length_size(&cs->max_width, parent_width);
-			if (b->pos.width > width_limit)
-			{
-				b->pos.width = width_limit;
-			}
-		}
-		b->pos.height = sz.width ? scaled(b->pos.width, sz.height, sz.width) : sz.height;
-	}
-	else
-	{
-		b->pos.width = wv_length_size(&cs->width, parent_width);
-		b->pos.height = (int)wv_length_val(&cs->height);
-
-		if (!wv_length_is_predefined(&cs->max_height))
-		{
-			int max_height = 0;
-			if (wv_box_height_limit(b, &cs->max_height, &max_height) && b->pos.height > max_height)
-			{
-				b->pos.height = max_height;
-			}
-		}
-		if (!wv_length_is_predefined(&cs->max_width))
-		{
-			const int width_limit = wv_length_size(&cs->max_width, parent_width);
-			if (b->pos.width > width_limit)
-			{
-				b->pos.width = width_limit;
-			}
-		}
-	}
-
-	wv_box_calc_outlines(b, parent_width);
-
-	b->pos.x += wv_box_cm_left(b);
-	b->pos.y += wv_box_cm_top(b);
-
-	return b->pos.width + wv_box_cm_left(b) + wv_box_cm_right(b);
+	return sz;
 }
 
-static int layout_svg(wv_box* b, int x, int y, int max_width)
+/* size within b's CSS min and max widths. */
+static int limited_width(const wv_box* b, int size, int parent_width)
+{
+	const wv_computed* cs = b->css;
+	/* Measured with no width, it is as wide as it would like to be. */
+	if (!wv_length_is_predefined(&cs->max_width) && !(parent_width <= 0 && wv_length_has_percent(&cs->max_width)))
+	{
+		size = wv_min(size, content_size(b, wv_length_size(&cs->max_width, parent_width), false));
+	}
+	return wv_max(size, content_size(b, wv_length_size(&cs->min_width, parent_width), false));
+}
+
+static int limited_height(const wv_box* b, int size)
+{
+	int limit = 0;
+	if (wv_box_height_limit(b, &b->css->max_height, &limit))
+	{
+		size = wv_min(size, limit);
+	}
+	return wv_box_height_limit(b, &b->css->min_height, &limit) ? wv_max(size, limit) : size;
+}
+
+/* A picture, drawing or form control: the size CSS gives it, what it does not give following from its natural shape,
+   or for a control its natural size. */
+static int layout_replaced(wv_box* b, int x, int y, int max_width)
 {
 	const wv_computed* cs = b->css;
 	const int parent_width = max_width;
+	const wv_size sz = natural_size(b);
+	const bool shaped = b->type != WV_EL_FIELD;
 
-	b->margins.top = wv_length_calc_percent(&cs->margins.top, 0);
-	b->margins.bottom = wv_length_calc_percent(&cs->margins.bottom, 0);
+	/* Also restores the margins as they were before a collapse. */
+	wv_box_resolve_box_edges(b, parent_width);
 
-	b->pos.x = x;
-	b->pos.y = y;
-
-	/* The CSS width and height, which parse_attributes sets from the attributes. */
-	b->pos.width = wv_length_is_predefined(&cs->width) ? 24 : (int)wv_length_val(&cs->width);
-	b->pos.height = wv_length_is_predefined(&cs->height) ? 24 : (int)wv_length_val(&cs->height);
-
-	if (!wv_length_is_predefined(&cs->max_width))
+	int height = 0;
+	const bool has_height = wv_box_get_predefined_height(b, &height);
+	const bool given = b->given_width >= 0;
+	const bool has_width = given || (!wv_length_is_predefined(&cs->width) &&
+	                                 !(parent_width <= 0 && wv_length_has_percent(&cs->width)));
+	int width = 0;
+	if (given)
 	{
-		const int mw = wv_length_size(&cs->max_width, parent_width);
-		if (b->pos.width > mw)
+		width = b->given_width;
+	}
+	else if (has_width)
+	{
+		width = limited_width(b, content_size(b, wv_length_size(&cs->width, parent_width), false), parent_width);
+	}
+	if (has_height)
+	{
+		height = limited_height(b, height);
+	}
+
+	if (has_width && !has_height)
+	{
+		height = limited_height(b, shaped && sz.width ? scaled(width, sz.height, sz.width) : sz.height);
+	}
+	else if (has_height && !has_width)
+	{
+		width = limited_width(b, shaped && sz.height ? scaled(height, sz.width, sz.height) : sz.width, parent_width);
+	}
+	else if (!has_width)
+	{
+		width = limited_width(b, sz.width, parent_width);
+		height = shaped && sz.width ? scaled(width, sz.height, sz.width) : sz.height;
+		const int limited = limited_height(b, height);
+		if (limited != height)
 		{
-			b->pos.width = mw;
+			width = shaped && height ? limited_width(b, scaled(limited, width, height), parent_width) : width;
+			height = limited;
 		}
 	}
-	if (!wv_length_is_predefined(&cs->max_height))
-	{
-		int mh = 0;
-		if (wv_box_height_limit(b, &cs->max_height, &mh) && b->pos.height > mh)
-		{
-			b->pos.height = mh;
-		}
-	}
+	b->pos.width = width;
+	b->pos.height = height;
 
 	wv_box_calc_outlines(b, parent_width);
 
-	b->pos.x += wv_box_cm_left(b);
-	b->pos.y += wv_box_cm_top(b);
+	b->pos.x = x + wv_box_cm_left(b);
+	b->pos.y = y + wv_box_cm_top(b);
 
 	return b->pos.width + wv_box_cm_left(b) + wv_box_cm_right(b);
 }
@@ -578,6 +591,11 @@ bool wv_box_collapse_bottom_margin(const wv_box* b)
 
 bool wv_box_get_predefined_height(const wv_box* b, int* p_height)
 {
+	if (b->has_given_height)
+	{
+		*p_height = b->given_height;
+		return true;
+	}
 	wv_length h = wv_box_css_height(b);
 	if (wv_length_is_predefined(&h))
 	{
@@ -617,7 +635,7 @@ int wv_box_calc_width(const wv_box* b, int def_val)
 		{
 			return wv_length_size(&w, b->doc->client_pos.width);
 		}
-		return wv_length_size(&w, wv_box_calc_width(b->parent, def_val));
+		return wv_length_size(&w, def_val);
 	}
 	return wv_max(0, wv_doc_cvt_units(b->doc, &w, b->css->font_size, 0));
 }
@@ -1313,8 +1331,6 @@ int wv_box_place_element(wv_box* b, wv_box* el, int max_width)
 			}
 		}
 		(void)wv_box_render(el, 0, line_top, max_width, false);
-		el->pos.x += wv_box_cm_left(el);
-		el->pos.y += wv_box_cm_top(el);
 		return 0;
 	}
 
@@ -1583,54 +1599,96 @@ bool wv_box_fetch_positioned(wv_box* b)
 	return ret;
 }
 
-/* One axis of a positioned box: its start and size from its offsets, in a containing block `size` long. */
-static void place_fixed_axis(int* start, int* length, wv_length lo, wv_length hi, int size, int cm_lo, int cm_hi,
-                             bool* need_render)
+/* Where a positioned box starts on one axis, from its offsets in a containing block `size` long; false where neither
+   offset places it, so it stays where the flow would have had it. */
+static bool place_axis(int* start, const wv_length* lo, const wv_length* hi, int size, int length, int cm_lo, int cm_hi,
+                       bool centred)
 {
-	if (wv_length_is_predefined(&lo) && wv_length_is_predefined(&hi))
+	const bool from_lo = !wv_length_is_predefined(lo);
+	const bool from_hi = !wv_length_is_predefined(hi);
+	const int at_lo = from_lo ? wv_length_calc_percent(lo, size) : 0;
+	const int at_hi = from_hi ? size - wv_length_calc_percent(hi, size) - length - cm_hi : 0;
+	if (from_lo)
 	{
-		return;
+		*start = at_lo + cm_lo;
+		if (from_hi && centred && at_hi > *start)
+		{
+			*start += (at_hi - *start) / 2;
+		}
+		return true;
 	}
-	if (!wv_length_is_predefined(&lo) && wv_length_is_predefined(&hi))
+	if (from_hi)
 	{
-		*start = wv_length_calc_percent(&lo, size) + cm_lo;
+		*start = at_hi;
 	}
-	else if (wv_length_is_predefined(&lo) && !wv_length_is_predefined(&hi))
-	{
-		*start = size - wv_length_calc_percent(&hi, size) - *length - cm_hi;
-	}
-	else
-	{
-		*start = wv_length_calc_percent(&lo, size) + cm_lo;
-		*length = size - wv_length_calc_percent(&lo, size) - wv_length_calc_percent(&hi, size) - (cm_lo + cm_hi);
-		*need_render = true;
-	}
+	return from_hi;
 }
 
-/* The same in this box: its content size, the padding on either side of it. */
-static bool place_absolute_axis(int* start, int* length, wv_length lo, wv_length hi, int size, int cm_lo, int cm_hi,
-                                int content, int pad_lo, int pad_hi, bool* need_render)
+static bool both_auto(const wv_length* lo, const wv_length* hi)
 {
-	if (wv_length_is_predefined(&lo) && wv_length_is_predefined(&hi))
+	return wv_length_is_predefined(lo) && wv_length_is_predefined(hi);
+}
+
+/* Sizes an absolutely positioned or fixed box against its containing block, which it was laid out before the size
+   of, and lays it out again where that changes it. */
+static void size_positioned(wv_box* el, int cb_width, int cb_height)
+{
+	const wv_computed* cs = el->css;
+	const wv_css_offsets* at = &cs->offsets;
+	const bool replaced = wv_box_is_replaced(el);
+	const bool table = cs->display == WV_DISPLAY_TABLE || el->type == WV_EL_TABLE_WRAPPER;
+	const int cm_x = wv_box_cm_left(el) + wv_box_cm_right(el);
+	const int cm_y = wv_box_cm_top(el) + wv_box_cm_bottom(el);
+	const int room_x =
+		wv_max(0, cb_width - (wv_length_is_predefined(&at->left) ? 0 : wv_length_calc_percent(&at->left, cb_width)) -
+	                  (wv_length_is_predefined(&at->right) ? 0 : wv_length_calc_percent(&at->right, cb_width)));
+	const int room_y =
+		wv_max(0, cb_height - (wv_length_is_predefined(&at->top) ? 0 : wv_length_calc_percent(&at->top, cb_height)) -
+	                  (wv_length_is_predefined(&at->bottom) ? 0 : wv_length_calc_percent(&at->bottom, cb_height)));
+
+	int width = el->pos.width;
+	bool fit = false;
+	if (!wv_length_is_predefined(&cs->width))
 	{
-		return false;
+		width = limited_width(el, content_size(el, wv_length_size(&cs->width, cb_width), false), cb_width);
 	}
-	if (!wv_length_is_predefined(&lo) && wv_length_is_predefined(&hi))
+	else if (!replaced && !wv_length_is_predefined(&at->left) && !wv_length_is_predefined(&at->right))
 	{
-		*start = wv_length_calc_percent(&lo, size) + cm_lo - pad_lo;
-	}
-	else if (wv_length_is_predefined(&lo) && !wv_length_is_predefined(&hi))
-	{
-		*start = content + pad_hi - wv_length_calc_percent(&hi, size) - *length - cm_hi;
+		width = limited_width(el, wv_max(0, room_x - cm_x), cb_width);
 	}
 	else
 	{
-		*start = wv_length_calc_percent(&lo, size) + cm_lo - pad_lo;
-		*length = content + pad_lo + pad_hi - wv_length_calc_percent(&lo, size) - wv_length_calc_percent(&hi, size) -
-		          (cm_lo + cm_hi);
-		*need_render = true;
+		fit = !replaced && el->parent && room_x != el->parent->pos.width;
 	}
-	return true;
+
+	int height = 0;
+	bool has_height = false;
+	if (wv_length_has_percent(&cs->height))
+	{
+		height = content_size(el, wv_length_calc_percent(&cs->height, cb_height), true);
+		has_height = true;
+	}
+	else if (wv_length_is_predefined(&cs->height) && !replaced && !table && !wv_length_is_predefined(&at->top) &&
+	         !wv_length_is_predefined(&at->bottom))
+	{
+		height = wv_max(0, room_y - cm_y);
+		has_height = true;
+	}
+	if (has_height)
+	{
+		el->given_height = limited_height(el, height);
+		el->has_given_height = true;
+	}
+	if (fit || table)
+	{
+		(void)wv_box_render(el, 0, 0, table && !fit ? wv_px_add(width, cm_x) : room_x, false);
+	}
+	else if (width != el->pos.width || (has_height && height != el->pos.height))
+	{
+		(void)wv_box_render_given(el, 0, 0, cb_width, width);
+		el->pos.width = width;
+	}
+	el->has_given_height = false;
 }
 
 void wv_box_render_positioned(wv_box* b, wv_render_type rt)
@@ -1661,90 +1719,37 @@ void wv_box_render_positioned(wv_box* b, wv_render_type rt)
 
 		if (process)
 		{
-			int parent_height = 0;
-			int parent_width = 0;
-			if (el_position == WV_ELEMENT_POSITION_FIXED)
-			{
-				parent_height = wnd_position.height;
-				parent_width = wnd_position.width;
-			}
-			else if (el->parent)
-			{
-				parent_height = wv_box_height(el->parent);
-				parent_width = wv_box_width(el->parent);
-			}
+			/* A fixed box is placed in the window, any other in the padding box of its nearest positioned ancestor, or
+			   with none in the first window full. */
+			const bool fixed = el_position == WV_ELEMENT_POSITION_FIXED;
+			const bool window = fixed || !b->parent;
+			const int cb_width = window ? wnd_position.width : b->pos.width + b->padding.left + b->padding.right;
+			const int cb_height = window ? wnd_position.height : b->pos.height + b->padding.top + b->padding.bottom;
+			const wv_pos flow = el->pos;
+			size_positioned(el, cb_width, cb_height);
+			el->pos.x = flow.x;
+			el->pos.y = flow.y;
 
-			const wv_length css_left = wv_box_css_left(el);
-			const wv_length css_right = wv_box_css_right(el);
-			const wv_length css_top = wv_box_css_top(el);
-			const wv_length css_bottom = wv_box_css_bottom(el);
-
-			bool need_render = false;
-
-			const wv_length el_w = wv_box_css_width(el);
-			const wv_length el_h = wv_box_css_height(el);
-			if (wv_length_has_percent(&el_w) && parent_width)
+			const wv_css_offsets* at = &el->css->offsets;
+			const wv_css_margins* margins = &el->css->margins;
+			const bool placed_x = place_axis(&el->pos.x, &at->left, &at->right, cb_width, el->pos.width,
+			                                 wv_box_cm_left(el), wv_box_cm_right(el),
+			                                 both_auto(&margins->left, &margins->right));
+			const bool placed_y = place_axis(&el->pos.y, &at->top, &at->bottom, cb_height, el->pos.height,
+			                                 wv_box_cm_top(el), wv_box_cm_bottom(el),
+			                                 both_auto(&margins->top, &margins->bottom));
+			if (!fixed)
 			{
-				const int w = content_size(el, wv_length_calc_percent(&el_w, parent_width), false);
-				if (el->pos.width != w)
-				{
-					need_render = true;
-					el->pos.width = w;
-				}
-			}
-			if (wv_length_has_percent(&el_h) && parent_height)
-			{
-				const int h = content_size(el, wv_length_calc_percent(&el_h, parent_height), true);
-				if (el->pos.height != h)
-				{
-					need_render = true;
-					el->pos.height = h;
-				}
-			}
-
-			bool cvt_x = false;
-			bool cvt_y = false;
-			if (el_position == WV_ELEMENT_POSITION_FIXED)
-			{
-				place_fixed_axis(&el->pos.x, &el->pos.width, css_left, css_right, parent_width, wv_box_cm_left(el),
-				                 wv_box_cm_right(el), &need_render);
-				place_fixed_axis(&el->pos.y, &el->pos.height, css_top, css_bottom, parent_height, wv_box_cm_top(el),
-				                 wv_box_cm_bottom(el), &need_render);
-			}
-			else
-			{
-				cvt_x = place_absolute_axis(&el->pos.x, &el->pos.width, css_left, css_right, parent_width,
-				                            wv_box_cm_left(el), wv_box_cm_right(el), b->pos.width, b->padding.left,
-				                            b->padding.right, &need_render);
-				cvt_y = place_absolute_axis(&el->pos.y, &el->pos.height, css_top, css_bottom, parent_height,
-				                            wv_box_cm_top(el), wv_box_cm_bottom(el), b->pos.height, b->padding.top,
-				                            b->padding.bottom, &need_render);
-			}
-
-			if (cvt_x || cvt_y)
-			{
-				int offset_x = 0;
-				int offset_y = 0;
+				/* A position is within its parent's content box. */
+				int offset_x = b->padding.left;
+				int offset_y = b->padding.top;
 				for (const wv_box* cur = el->parent; cur && cur != b; cur = cur->parent)
 				{
 					offset_x += cur->pos.x;
 					offset_y += cur->pos.y;
 				}
-				if (cvt_x)
-				{
-					el->pos.x -= offset_x;
-				}
-				if (cvt_y)
-				{
-					el->pos.y -= offset_y;
-				}
-			}
-
-			if (need_render)
-			{
-				const wv_pos pos = el->pos;
-				(void)wv_box_render(el, wv_box_left(el), wv_box_top(el), wv_box_width(el), true);
-				el->pos = pos;
+				el->pos.x -= placed_x ? offset_x : 0;
+				el->pos.y -= placed_y ? offset_y : 0;
 			}
 
 			if (el_position == WV_ELEMENT_POSITION_FIXED)

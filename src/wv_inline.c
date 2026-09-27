@@ -53,6 +53,10 @@ int wv_box_get_base_line(const wv_box* b)
 	{
 		return wv_box_get_base_line(b->parent);
 	}
+	if (b->type == WV_EL_FIELD)
+	{
+		return wv_field_base_line(b);
+	}
 	if (wv_box_is_replaced(b))
 	{
 		return 0;
@@ -178,7 +182,7 @@ int wv_box_render_inline(wv_box* b, wv_box* container, int max_width)
 
 int wv_box_line_height(const wv_box* b)
 {
-	return b->type == WV_EL_IMAGE ? wv_box_height(b) : b->css->line_height;
+	return b->type == WV_EL_IMAGE || b->type == WV_EL_FIELD ? wv_box_height(b) : b->css->line_height;
 }
 
 bool wv_box_is_first_child_inline(const wv_box* b, const wv_box* el)

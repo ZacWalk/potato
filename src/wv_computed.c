@@ -30,6 +30,7 @@ static const wv_computed initial_style = {
 			.list_style_image = wv_empty,
 			.list_style_image_baseurl = wv_empty,
 			.cursor = "auto",
+			.fill = wv_empty,
 			.border_collapse = WV_BORDER_COLLAPSE_SEPARATE,
 			.caption_side = WV_CAPTION_SIDE_TOP,
 		},
@@ -65,10 +66,12 @@ static const wv_computed initial_style = {
 		},
 	.flex_direction = WV_FLEX_DIRECTION_ROW,
 	.flex_wrap = WV_FLEX_WRAP_NOWRAP,
-	.justify_content = WV_FLEX_JUSTIFY_CONTENT_FLEX_START,
+	.justify_content = WV_FLEX_JUSTIFY_CONTENT_STRETCH,
+	.align_content = WV_FLEX_JUSTIFY_CONTENT_STRETCH,
 	.align_items = WV_FLEX_ALIGN_ITEMS_STRETCH,
-	/* auto, the container's alignment, is stretch. */
-	.align_self = WV_FLEX_ALIGN_ITEMS_STRETCH,
+	.align_self = WV_FLEX_ALIGN_ITEMS_AUTO,
+	.justify_items = WV_FLEX_ALIGN_ITEMS_STRETCH,
+	.justify_self = WV_FLEX_ALIGN_ITEMS_AUTO,
 	.flex_shrink = 1,
 	.flex_basis = LEN_AUTO,
 	.row_gap = LEN_AUTO,
@@ -346,10 +349,12 @@ wv_style_change wv_compare_styles(const wv_computed* before, const wv_computed* 
 		margins_eq(&before->margins, &after->margins) && margins_eq(&before->padding, &after->padding) &&
 		border_widths_eq(&before->borders, &after->borders) && before->flex_direction == after->flex_direction &&
 		before->flex_wrap == after->flex_wrap && before->justify_content == after->justify_content &&
-		before->align_items == after->align_items && before->align_self == after->align_self &&
-		before->flex_grow == after->flex_grow && before->flex_shrink == after->flex_shrink &&
-		wv_length_eq(&before->flex_basis, &after->flex_basis) && before->flex_gap == after->flex_gap &&
-		wv_length_eq(&before->row_gap, &after->row_gap) && wv_length_eq(&before->column_gap, &after->column_gap) &&
+		before->align_content == after->align_content && before->align_items == after->align_items &&
+		before->align_self == after->align_self && before->flex_grow == after->flex_grow &&
+		before->flex_shrink == after->flex_shrink && wv_length_eq(&before->flex_basis, &after->flex_basis) &&
+		before->order == after->order && before->justify_items == after->justify_items &&
+		before->justify_self == after->justify_self && wv_length_eq(&before->row_gap, &after->row_gap) &&
+		wv_length_eq(&before->column_gap, &after->column_gap) &&
 		wv_eq(before->grid_template_columns, after->grid_template_columns) &&
 		wv_eq(before->grid_template_rows, after->grid_template_rows) &&
 		wv_eq(before->grid_template_areas, after->grid_template_areas) &&
@@ -550,6 +555,13 @@ static void parse_background_position(dd_arena* a, const char* text, wv_css_posi
 	}
 }
 
+/* The first image a list of background layers names by URL. */
+static const char* first_url(dd_arena* a, const char* text)
+{
+	const char* url = strstr(text, "url(");
+	return url ? wv_css_parse_url(a, url) : wv_empty;
+}
+
 static void parse_background_size(dd_arena* a, const char* text, wv_css_position* position)
 {
 	const wv_strs parts = wv_split_s(a, text, " \t");
@@ -651,7 +663,7 @@ typedef struct eval_ctx
 	int font_size;
 	bool border_color_set[4];
 	bool display_declared;
-	bool masked;
+	wv_background* mask;
 } eval_ctx;
 
 static wv_length resolve(const eval_ctx* ctx, wv_length length)
@@ -712,6 +724,49 @@ static void border_style(const eval_ctx* ctx, wv_border* side, const wv_border* 
 	else if (kind != WV_VALUE_INITIAL && kind != WV_VALUE_UNSET)
 	{
 		side->style = (wv_border_style)keyword_of(v, WV_BORDER_STYLE_NONE);
+	}
+}
+
+static void apply_mask(eval_ctx* ctx, wv_prop id, const wv_value* v, const char* text)
+{
+	if (v->type != WV_VALUE_TEXT && v->type != WV_VALUE_KEYWORD)
+	{
+		return;
+	}
+	if (!ctx->mask)
+	{
+		ctx->mask = dd_arena_alloc(&ctx->doc->styles, sizeof *ctx->mask, _Alignof(wv_background));
+		if (!ctx->mask)
+		{
+			return;
+		}
+		*ctx->mask = initial_style.bg;
+	}
+	wv_background* mask = ctx->mask;
+	dd_arena* a = &ctx->doc->styles;
+	if (id == WV_PROP_POTATO_MASK_BASEURL)
+	{
+		mask->baseurl = text;
+	}
+	else if (id == WV_PROP_POTATO_MASK_IMAGE)
+	{
+		mask->image = first_url(a, text);
+	}
+	else if (id == WV_PROP_POTATO_MASK_REPEAT)
+	{
+		mask->repeat = (wv_background_repeat)keyword_of(v, WV_BACKGROUND_REPEAT_REPEAT);
+	}
+	else if (id == WV_PROP_POTATO_MASK_POSITION)
+	{
+		parse_background_position(a, text, &mask->position);
+		wv_doc_cvt_units(ctx->doc, &mask->position.x, ctx->font_size, 0);
+		wv_doc_cvt_units(ctx->doc, &mask->position.y, ctx->font_size, 0);
+	}
+	else
+	{
+		parse_background_size(a, text, &mask->position);
+		wv_doc_cvt_units(ctx->doc, &mask->position.width, ctx->font_size, 0);
+		wv_doc_cvt_units(ctx->doc, &mask->position.height, ctx->font_size, 0);
 	}
 }
 
@@ -815,7 +870,22 @@ static void apply_property(eval_ctx* ctx, wv_prop id, const wv_value* v, const c
 		if (!inherit && !unset)
 		{
 			inherited->list_style_image = initial || wv_ieq(text, "none") ? wv_empty : text;
-			inherited->list_style_image_baseurl = wv_declared_get(ctx->declared, WV_PROP_LIST_STYLE_IMAGE_BASEURL);
+		}
+		break;
+	case WV_PROP_LIST_STYLE_IMAGE_BASEURL:
+		if (kind == WV_VALUE_TEXT)
+		{
+			inherited->list_style_image_baseurl = text;
+		}
+		break;
+	case WV_PROP_FILL:
+		if (initial)
+		{
+			inherited->fill = wv_empty;
+		}
+		else if (kind == WV_VALUE_TEXT)
+		{
+			inherited->fill = text;
 		}
 		break;
 	case WV_PROP_CURSOR:
@@ -973,19 +1043,17 @@ static void apply_property(eval_ctx* ctx, wv_prop id, const wv_value* v, const c
 		{
 			cs->bg.color = cs->inherited.color;
 		}
-		else if (kind == WV_VALUE_TEXT)
-		{
-			cs->bg.color = wv_rgba(0, 0, 0, 255);
-		}
 		break;
 	case WV_PROP_BACKGROUND_IMAGE:
 		if (inherit)
 		{
 			cs->bg.image = parent ? parent->bg.image : wv_empty;
+			cs->bg.gradient = parent ? parent->bg.gradient : NULL;
 		}
 		else if (kind == WV_VALUE_TEXT)
 		{
-			cs->bg.image = wv_css_parse_url(a, text);
+			cs->bg.image = first_url(a, text);
+			cs->bg.gradient = wv_gradient_parse(ctx->doc, text, cs->inherited.color, ctx->font_size);
 		}
 		break;
 	case WV_PROP_BACKGROUND_IMAGE_BASEURL:
@@ -1060,14 +1128,26 @@ static void apply_property(eval_ctx* ctx, wv_prop id, const wv_value* v, const c
 			cs->bg.origin = (wv_background_box)keyword_of(v, WV_BACKGROUND_BOX_PADDING);
 		}
 		break;
-	case WV_PROP_POTATO_MASK: ctx->masked = kind == WV_VALUE_NUMBER && v->number == 1; break;
+	case WV_PROP_POTATO_MASK_BASEURL:
+	case WV_PROP_POTATO_MASK_IMAGE:
+	case WV_PROP_POTATO_MASK_POSITION:
+	case WV_PROP_POTATO_MASK_REPEAT:
+	case WV_PROP_POTATO_MASK_SIZE: apply_mask(ctx, id, v, text); break;
 	case WV_PROP_FLEX_DIRECTION: OWN_KEYWORD(flex_direction, wv_flex_direction, WV_FLEX_DIRECTION_ROW); break;
 	case WV_PROP_FLEX_WRAP: OWN_KEYWORD(flex_wrap, wv_flex_wrap, WV_FLEX_WRAP_NOWRAP); break;
 	case WV_PROP_JUSTIFY_CONTENT:
-		OWN_KEYWORD(justify_content, wv_flex_justify_content, WV_FLEX_JUSTIFY_CONTENT_FLEX_START);
+		OWN_KEYWORD(justify_content, wv_flex_justify_content, WV_FLEX_JUSTIFY_CONTENT_STRETCH);
+		break;
+	case WV_PROP_ALIGN_CONTENT:
+		OWN_KEYWORD(align_content, wv_flex_justify_content, WV_FLEX_JUSTIFY_CONTENT_STRETCH);
 		break;
 	case WV_PROP_ALIGN_ITEMS: OWN_KEYWORD(align_items, wv_flex_align_items, WV_FLEX_ALIGN_ITEMS_STRETCH); break;
-	case WV_PROP_ALIGN_SELF: OWN_KEYWORD(align_self, wv_flex_align_items, WV_FLEX_ALIGN_ITEMS_STRETCH); break;
+	case WV_PROP_ALIGN_SELF: OWN_KEYWORD(align_self, wv_flex_align_items, WV_FLEX_ALIGN_ITEMS_AUTO); break;
+	case WV_PROP_JUSTIFY_ITEMS: OWN_KEYWORD(justify_items, wv_flex_align_items, WV_FLEX_ALIGN_ITEMS_STRETCH); break;
+	case WV_PROP_JUSTIFY_SELF: OWN_KEYWORD(justify_self, wv_flex_align_items, WV_FLEX_ALIGN_ITEMS_AUTO); break;
+	case WV_PROP_OBJECT_FIT: OWN_KEYWORD(object_fit, wv_object_fit, WV_OBJECT_FIT_FILL); break;
+	case WV_PROP_ORDER: OWN(order, kind == WV_VALUE_NUMBER ? wv_px_d((double)v->number) : 0); break;
+	case WV_PROP_OPACITY: OWN(see_through, kind == WV_VALUE_NUMBER && v->number <= 0.0f); break;
 	case WV_PROP_FLEX_GROW:
 		OWN(flex_grow, kind == WV_VALUE_NUMBER && v->number >= 0.0f && v->number <= FLT_MAX ? v->number : 0.0f);
 		break;
@@ -1075,17 +1155,6 @@ static void apply_property(eval_ctx* ctx, wv_prop id, const wv_value* v, const c
 		OWN(flex_shrink, kind == WV_VALUE_NUMBER && v->number >= 0.0f && v->number <= FLT_MAX ? v->number : 1.0f);
 		break;
 	case WV_PROP_FLEX_BASIS: OWN_LENGTH(flex_basis); break;
-	case WV_PROP_GAP:
-		if (inherit && parent)
-		{
-			cs->flex_gap = parent->flex_gap;
-		}
-		else if (kind == WV_VALUE_LENGTH)
-		{
-			const wv_length gap = resolve(ctx, v->length);
-			cs->flex_gap = (int)wv_length_val(&gap);
-		}
-		break;
 	case WV_PROP_ROW_GAP: OWN_LENGTH(row_gap); break;
 	case WV_PROP_COLUMN_GAP: OWN_LENGTH(column_gap); break;
 	case WV_PROP_GRID_TEMPLATE_COLUMNS: OWN(grid_template_columns, text); break;
@@ -1106,8 +1175,6 @@ static void apply_property(eval_ctx* ctx, wv_prop id, const wv_value* v, const c
 	case WV_PROP_FONT_SIZE:
 	case WV_PROP_FONT_VARIANT:
 	case WV_PROP_GRID_AUTO_FLOW:
-	case WV_PROP_JUSTIFY_SELF:
-	case WV_PROP_LIST_STYLE_IMAGE_BASEURL:
 	case WV_PROP_COUNT:
 	case WV_PROP_UNKNOWN: break;
 	}
@@ -1137,6 +1204,16 @@ typedef struct resolved_value
 	const char* text;
 } resolved_value;
 
+/* The part of an expanded shorthand that is id's; unset where the shorthand turned out to be no value. */
+static resolved_value expanded_value(const wv_expansion* e, wv_prop id, wv_value* substituted)
+{
+	const wv_decl* d = wv_style_find(&e->style, id);
+	memset(substituted, 0, sizeof *substituted);
+	substituted->type = WV_VALUE_UNSET;
+	const resolved_value r = {d ? &d->parsed : substituted, d ? d->value : wv_empty};
+	return r;
+}
+
 /* A declaration's value for this element: as parsed, or for one using var(), parsed again once its variables are
    substituted. */
 static resolved_value value_of(wv_document* doc, const wv_computed* cs, const wv_decl* d, wv_value* substituted)
@@ -1148,7 +1225,21 @@ static resolved_value value_of(wv_document* doc, const wv_computed* cs, const wv
 	}
 	dd_arena* a = &doc->styles;
 	const wv_map* custom = cs->custom;
+	wv_expansion* cached = &doc->expansion;
+	if (d->shorthand && cached->value == d->value && cached->shorthand == d->shorthand && cached->custom == custom)
+	{
+		return expanded_value(cached, d->id, substituted);
+	}
 	const char* text = wv_trim(a, wv_substitute_var_references(a, d->value, custom_property, &custom));
+	if (d->shorthand)
+	{
+		memset(cached, 0, sizeof *cached);
+		cached->value = d->value;
+		cached->shorthand = d->shorthand;
+		cached->custom = custom;
+		wv_style_add_property(&cached->style, a, d->shorthand, text, d->baseurl, false);
+		return expanded_value(cached, d->id, substituted);
+	}
 	if (!text[0])
 	{
 		memset(substituted, 0, sizeof *substituted);
@@ -1301,11 +1392,15 @@ void wv_el_compute_style(wv_element* el)
 		}
 	}
 
-	/* A masked background shows only through its mask, which is not drawn: paint none rather than a block. */
-	if (ctx.masked)
+	/* Text that shows a gradient through itself is drawn in one of its colours. */
+	if (cs->bg.clip == WV_BACKGROUND_BOX_TEXT && cs->bg.gradient && !inherited->color.alpha)
 	{
-		cs->bg.color = wv_rgba(0, 0, 0, 0);
-		cs->bg.image = wv_empty;
+		inherited->color = cs->bg.gradient->stops[cs->bg.gradient->count / 2].color;
+	}
+
+	if (ctx.mask && ctx.mask->image[0])
+	{
+		cs->mask = ctx.mask;
 	}
 
 	/* The element of an <img> is replaced content laid out as an inline block until a rule says otherwise. */
@@ -1328,6 +1423,11 @@ void wv_el_compute_style(wv_element* el)
 		{
 			cs->display = WV_DISPLAY_BLOCK;
 		}
+	}
+	if (cs->position == WV_ELEMENT_POSITION_STICKY)
+	{
+		cs->position = WV_ELEMENT_POSITION_RELATIVE;
+		cs->offsets = wv_computed_initial()->offsets;
 	}
 	/* Floats and absolutely positioned boxes are blockified: a table stays a table and an inline flex container
 	   becomes a block-level one. What generates no box has nothing to blockify. */

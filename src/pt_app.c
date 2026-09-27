@@ -14,6 +14,7 @@
 #include "libdesktop/sys/settings.h"
 #include "libdesktop/sys/sync.h"
 #include "libdesktop/sys/time.h"
+#include "libdesktop/text/utf.h"
 #include "libdesktop/web/client.h"
 
 #include <math.h>
@@ -71,8 +72,8 @@ static int32_t safe_i32(dd_string s, int32_t fallback)
 	memcpy(buf, s.p, n);
 	buf[n] = 0;
 	char* end = NULL;
-	const long v = strtol(buf, &end, 10);
-	if (end == buf || *end != 0)
+	const long long v = strtoll(buf, &end, 10);
+	if (end == buf || *end != 0 || v < INT32_MIN || v > INT32_MAX)
 	{
 		return fallback;
 	}
@@ -354,7 +355,7 @@ void pt_restore_address(void)
 void pt_show_title(dd_string title)
 {
 	pt_app_state* a = &g_app;
-	const size_t tlen = title.len < PT_TITLE_CAP - 1 ? title.len : PT_TITLE_CAP - 1;
+	const size_t tlen = title.len < PT_TITLE_CAP ? title.len : txt_utf8_floor(title, PT_TITLE_CAP - 1);
 	if (tlen == strlen(a->page_title) && (tlen == 0 || memcmp(title.p, a->page_title, tlen) == 0))
 	{
 		return;
@@ -942,7 +943,7 @@ static void load_url(dd_string url)
 		return;
 	}
 
-	if (pt_has_scheme(url))
+	if (pt_is_absolute_url(url))
 	{
 		show_error(url, (dd_string)DD_STR("Cannot open this address"),
 		           (dd_string)DD_STR("Potato opens http, https and local files."));
@@ -953,9 +954,11 @@ static void load_url(dd_string url)
 	}
 }
 
+/* While a load is on its way the page shown is still the one before, whose position is not the new entry's. */
 static void remember_scroll(pt_app_state* a)
 {
-	if (a->page.doc != NULL && a->history_pos < a->history_count)
+	if (a->page.doc != NULL && a->history_pos < a->history_count &&
+	    pt_same_document(dd_string_cstr(a->history[a->history_pos].url), dd_string_cstr(a->current_url)))
 	{
 		a->history[a->history_pos].scroll_y = a->page.scroll_y;
 	}

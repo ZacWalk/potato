@@ -21,6 +21,8 @@ enum
 	PT_MAX_FONTS = 1024,
 	PT_MAX_FONT_ZOOMS = 16,
 	PT_WORD_CACHE_LIMIT = 200000,
+	PT_WORD_CACHE_BYTES = 16 * 1024 * 1024,
+	PT_WORD_CACHE_LONGEST = 1024, /* Longer runs are measured each time. */
 	PT_MAX_IN_FLIGHT = 512,
 	/* The most fetches the session makes at once; the rest of the jobs wait for room. */
 	PT_SESSION_REQUESTS = 64,
@@ -193,15 +195,42 @@ dd_string pt_scratch_file_path(const pt_scratch_file* f)
 
 /* ---- Image representation ----------------------------------------------------------------------------------- */
 
+enum
+{
+	PT_IMAGE_VARIANTS = 32,
+	/* What an image keeps once a page has stopped drawing it at those sizes and tints. */
+	PT_IDLE_VARIANTS = 8,
+	PT_VARIANT_MAX_SIDE = 2048,
+	PT_VARIANT_MAX_AREA = 8 * PT_VARIANT_MAX_SIDE * PT_VARIANT_MAX_SIDE
+};
+
+/* An image as it was drawn at one size and tint: a drawing's shapes, or a picture's alpha in a colour. */
+typedef struct pt_image_variant
+{
+	int32_t width;
+	int32_t height;
+	bool tinted;
+	wv_color tint;
+	uint64_t used; /* The recording that last drew it. */
+	draw_texture_ref tex;
+} pt_image_variant;
+
 struct wv_image
 {
 	const dd_allocator* alloc;
 	const pf_image_block* block;
-	uint8_t* svg_pixels;
-	size_t svg_bytes;
-	dd_image_view view;
+	/* The placeholder's pixels, for a drawing whose shapes cannot be drawn. */
+	uint8_t* pixels;
+	size_t pixel_bytes;
+	/* The source of a drawing, which is drawn at the size it is shown. */
+	uint8_t* svg;
+	size_t svg_len;
+	wv_size size;
+	dd_image_view view; /* Empty for a drawing. */
 	draw_texture_ref tex;
 	draw_textures* tex_table;
+	pt_image_variant variants[PT_IMAGE_VARIANTS];
+	int32_t variant_count;
 	bool stand_in;
 };
 
@@ -320,7 +349,11 @@ typedef struct pt_host_state
 	pt_word_slot* word_slots;
 	size_t word_cap;
 	size_t word_count;
+	size_t word_bytes;
 	dd_arena word_arena;
+
+	/* Raised as each recording begins: a recording's textures stay until it has been drawn. */
+	uint64_t recording;
 
 	/* Async resource fetching. jobs_lock guards what pt_res_job shares: the UI thread takes, starts, answers and
 	   retires jobs while the session's callbacks, on its worker and WinHTTP threads, write the fetching ones and the
@@ -633,6 +666,21 @@ draw_atlas* pt_host_atlas(void)
 
 /* ---- wv_host font and measurement --------------------------------------------------------------------------- */
 
+static void font_metrics_of(draw_text_cache* cache, draw_font face, wv_font_metrics* metrics)
+{
+	if (metrics != NULL)
+	{
+		draw_font_info info;
+		memset(&info, 0, sizeof info);
+		(void)draw_font_metrics(cache, face, &info);
+		metrics->height = info.height;
+		metrics->ascent = info.ascent;
+		metrics->descent = info.descent;
+		metrics->x_height = info.x_height;
+		metrics->draw_spaces = true;
+	}
+}
+
 static wv_font host_create_font(void* ctx, const wv_font_desc* desc, wv_font_metrics* metrics)
 {
 	(void)ctx;
@@ -664,20 +712,30 @@ static wv_font host_create_font(void* ctx, const wv_font_desc* desc, wv_font_met
 		if (e->size == size && e->weight == weight && e->italic == desc->italic && e->underline == desc->underline &&
 		    e->strikeout == desc->strikeout && dd_string_eq(dd_string_cstr(e->family), family))
 		{
-			if (metrics != NULL)
-			{
-				draw_font_info info;
-				memset(&info, 0, sizeof info);
-				(void)draw_font_metrics(cache, e->face, &info);
-				metrics->height = info.height;
-				metrics->ascent = info.ascent;
-				metrics->descent = info.descent;
-				metrics->x_height = info.x_height;
-				metrics->draw_spaces = true;
-			}
+			font_metrics_of(cache, e->face, metrics);
 			dd_arena_restore(&g_host.scratch, mark);
 			return (wv_font)(i + 1);
 		}
+	}
+
+	/* With every entry in use, a further font shows in the one nearest in size, then weight, rather than not at all. */
+	if (g_host.font_count == PT_MAX_FONTS)
+	{
+		uint32_t nearest = 0;
+		float least = FLT_MAX;
+		for (uint32_t i = 0; i < g_host.font_count; ++i)
+		{
+			const pt_font_entry* e = &g_host.fonts[i];
+			const float apart = fabsf(e->size - size) * 1000.0f + fabsf((float)(e->weight - weight));
+			if (apart < least)
+			{
+				least = apart;
+				nearest = i;
+			}
+		}
+		font_metrics_of(cache, g_host.fonts[nearest].face, metrics);
+		dd_arena_restore(&g_host.scratch, mark);
+		return (wv_font)(nearest + 1);
 	}
 
 	draw_font_desc dfd;
@@ -693,35 +751,20 @@ static wv_font host_create_font(void* ctx, const wv_font_desc* desc, wv_font_met
 		dd_arena_restore(&g_host.scratch, mark);
 		return 0;
 	}
-	if (metrics != NULL)
-	{
-		draw_font_info info;
-		memset(&info, 0, sizeof info);
-		(void)draw_font_metrics(cache, face, &info);
-		metrics->height = info.height;
-		metrics->ascent = info.ascent;
-		metrics->descent = info.descent;
-		metrics->x_height = info.x_height;
-		metrics->draw_spaces = true;
-	}
-	if (g_host.font_count < PT_MAX_FONTS)
-	{
-		pt_font_entry* e = &g_host.fonts[g_host.font_count++];
-		memset(e, 0, sizeof *e);
-		e->face = face;
-		const size_t copy = family.len < sizeof e->family - 1 ? family.len : sizeof e->family - 1;
-		memcpy(e->family, family.p, copy);
-		e->family[copy] = 0;
-		e->size = size;
-		e->weight = weight;
-		e->italic = desc->italic;
-		e->underline = desc->underline;
-		e->strikeout = desc->strikeout;
-		dd_arena_restore(&g_host.scratch, mark);
-		return (wv_font)g_host.font_count;
-	}
+	font_metrics_of(cache, face, metrics);
+	pt_font_entry* e = &g_host.fonts[g_host.font_count++];
+	memset(e, 0, sizeof *e);
+	e->face = face;
+	const size_t copy = family.len < sizeof e->family - 1 ? family.len : sizeof e->family - 1;
+	memcpy(e->family, family.p, copy);
+	e->family[copy] = 0;
+	e->size = size;
+	e->weight = weight;
+	e->italic = desc->italic;
+	e->underline = desc->underline;
+	e->strikeout = desc->strikeout;
 	dd_arena_restore(&g_host.scratch, mark);
-	return 0;
+	return (wv_font)g_host.font_count;
 }
 
 static void host_destroy_font(void* ctx, wv_font font)
@@ -813,6 +856,7 @@ static void word_cache_reset(void)
 		memset(g_host.word_slots, 0, g_host.word_cap * sizeof g_host.word_slots[0]);
 	}
 	g_host.word_count = 0;
+	g_host.word_bytes = 0;
 	dd_arena_free(&g_host.word_arena);
 	dd_arena_init_growable(&g_host.word_arena, g_host.alloc, 64 * 1024);
 }
@@ -858,18 +902,16 @@ static int host_text_width(void* ctx, wv_font font, dd_string text)
 	{
 		return 0;
 	}
-	if (g_host.word_count > PT_WORD_CACHE_LIMIT)
+	if (g_host.word_count > PT_WORD_CACHE_LIMIT || g_host.word_bytes > PT_WORD_CACHE_BYTES)
 	{
 		word_cache_reset();
 	}
-	if (g_host.word_cap == 0 || (g_host.word_count + 1) * 2 > g_host.word_cap)
+	if (text.len > PT_WORD_CACHE_LONGEST ||
+	    ((g_host.word_cap == 0 || (g_host.word_count + 1) * 2 > g_host.word_cap) && !word_cache_grow()))
 	{
-		if (!word_cache_grow())
-		{
-			ld_size sz = {0, 0};
-			(void)draw_text_measure(cache, entry->face, DRAW_TEXT_SINGLE_LINE, text, 1000000, 1000, &sz);
-			return sz.width;
-		}
+		ld_size sz = {0, 0};
+		(void)draw_text_measure(cache, entry->face, DRAW_TEXT_SINGLE_LINE, text, 1000000, 1000, &sz);
+		return sz.width;
 	}
 	const uint64_t h = hash_word(cache, font, text);
 	size_t idx = (size_t)h & (g_host.word_cap - 1);
@@ -898,193 +940,34 @@ static int host_text_width(void* ctx, wv_font font, dd_string text)
 		g_host.word_slots[idx].width = sz.width;
 		g_host.word_slots[idx].text = copy;
 		g_host.word_count++;
+		g_host.word_bytes += text.len + 1;
 	}
 	return sz.width;
 }
 
-/* ---- SVG stand-in and image decoding ------------------------------------------------------------------------ */
+/* ---- SVG images and image decoding ------------------------------------------------------------------------ */
 
-static dd_string svg_attribute(dd_string tag, const char* name)
+/* A grey box with a cross, for a drawing whose shapes cannot be drawn. */
+static bool make_placeholder(wv_image* img)
 {
-	const size_t nlen = strlen(name);
-	size_t pos = 0;
-	while (pos + nlen <= tag.len)
-	{
-		if (memcmp(tag.p + pos, name, nlen) == 0)
-		{
-			const bool valid_start = pos == 0 || isspace(tag.p[pos - 1]);
-			size_t eq = pos + nlen;
-			while (eq < tag.len && isspace(tag.p[eq]))
-			{
-				eq++;
-			}
-			if (valid_start && eq < tag.len && tag.p[eq] == '=')
-			{
-				eq++;
-				while (eq < tag.len && isspace(tag.p[eq]))
-				{
-					eq++;
-				}
-				if (eq >= tag.len)
-				{
-					return dd_string_make(NULL, 0);
-				}
-				const uint8_t quote = tag.p[eq];
-				if (quote == '\'' || quote == '"')
-				{
-					size_t end = eq + 1;
-					while (end < tag.len && tag.p[end] != quote)
-					{
-						end++;
-					}
-					return end < tag.len ? dd_string_make(tag.p + eq + 1, end - (eq + 1)) : dd_string_make(NULL, 0);
-				}
-				size_t end = eq;
-				while (end < tag.len && !isspace(tag.p[end]) && tag.p[end] != '>')
-				{
-					end++;
-				}
-				return dd_string_make(tag.p + eq, end - eq);
-			}
-		}
-		pos++;
-	}
-	return dd_string_make(NULL, 0);
-}
-
-static double svg_number(dd_string value)
-{
-	if (value.len == 0)
-	{
-		return 0.0;
-	}
-	char buf[64];
-	const size_t len = value.len < sizeof buf - 1 ? value.len : sizeof buf - 1;
-	for (size_t i = 0; i < len; ++i)
-	{
-		if (value.p[i] == '%')
-		{
-			return 0.0;
-		}
-		buf[i] = (char)value.p[i];
-	}
-	buf[len] = 0;
-	char* end = NULL;
-	const double r = strtod(buf, &end);
-	return end != buf && r > 0.0 && r <= DBL_MAX ? r : 0.0;
-}
-
-/* A placeholder's side in pixels: 1 to 2048, whatever the number was. */
-static int32_t svg_side(double v)
-{
-	if (!(v >= 1.0))
-	{
-		return 1;
-	}
-	return v >= 2048.0 ? 2048 : (int32_t)(v + 0.5);
-}
-
-static wv_image* make_svg_placeholder(dd_string text)
-{
-	const size_t scan_len = text.len < 8192 ? text.len : 8192;
-	uint8_t lower[8193];
-	for (size_t i = 0; i < scan_len; ++i)
-	{
-		lower[i] = (uint8_t)tolower(text.p[i]);
-	}
-	lower[scan_len] = 0;
-	const char* start = strstr((const char*)lower, "<svg");
-	if (start == NULL)
-	{
-		return NULL;
-	}
-	const char* end = strchr(start + 4, '>');
-	if (end == NULL)
-	{
-		return NULL;
-	}
-	const dd_string tag = dd_string_make((const uint8_t*)start, (size_t)(end - start + 1));
-	double width = svg_number(svg_attribute(tag, "width"));
-	double height = svg_number(svg_attribute(tag, "height"));
-	double view_w = 0.0;
-	double view_h = 0.0;
-	const dd_string view_box = svg_attribute(tag, "viewbox");
-	if (view_box.len != 0)
-	{
-		char vb[128];
-		const size_t vlen = view_box.len < sizeof vb - 1 ? view_box.len : sizeof vb - 1;
-		memcpy(vb, view_box.p, vlen);
-		vb[vlen] = 0;
-		const char* cur = vb;
-		for (int32_t part = 0; part < 4; ++part)
-		{
-			while (*cur != 0 && (isspace((unsigned char)*cur) || *cur == ','))
-			{
-				cur++;
-			}
-			char* num_end = NULL;
-			const double v = strtod(cur, &num_end);
-			if (num_end == cur)
-			{
-				break;
-			}
-			/* Only a finite, positive extent counts; anything else is no viewBox size. */
-			const double extent = v > 0.0 && v <= DBL_MAX ? v : 0.0;
-			if (part == 2)
-			{
-				view_w = extent;
-			}
-			if (part == 3)
-			{
-				view_h = extent;
-			}
-			cur = num_end;
-		}
-	}
-	if (width <= 0.0)
-	{
-		width = view_w;
-	}
-	if (height <= 0.0)
-	{
-		height = view_h;
-	}
-	if (width <= 0.0 && height > 0.0 && view_w > 0.0 && view_h > 0.0)
-	{
-		width = height * view_w / view_h;
-	}
-	if (height <= 0.0 && width > 0.0 && view_w > 0.0 && view_h > 0.0)
-	{
-		height = width * view_h / view_w;
-	}
-	if (width <= 0.0)
-	{
-		width = 300.0;
-	}
-	if (height <= 0.0)
-	{
-		height = 150.0;
-	}
-
-	const int32_t bw = svg_side(width);
-	const int32_t bh = svg_side(height);
-
+	const int32_t bw = img->size.width;
+	const int32_t bh = img->size.height;
 	size_t stride = 0;
 	size_t bytes = 0;
 	if (!draw_surface_layout(DD_PIXEL_BGRA8, bw, bh, &stride, &bytes))
 	{
-		return NULL;
+		return false;
 	}
-	uint8_t* pixels = (uint8_t*)dd_alloc(g_host.alloc, bytes);
+	uint8_t* pixels = (uint8_t*)dd_alloc(img->alloc, bytes);
 	if (pixels == NULL)
 	{
-		return NULL;
+		return false;
 	}
 	dd_image_slice slice;
 	if (draw_surface_make(dd_slice_u8_make(pixels, bytes), DD_PIXEL_BGRA8, bw, bh, &slice) != DD_OK)
 	{
-		dd_free(g_host.alloc, pixels, bytes);
-		return NULL;
+		dd_free(img->alloc, pixels, bytes);
+		return false;
 	}
 	const uint32_t fill = 0xFFEEEEEEu;
 	const uint32_t border = 0xFF999999u;
@@ -1103,23 +986,53 @@ static wv_image* make_svg_placeholder(dd_string text)
 			row[bw - 1 - d] = diag;
 		}
 	}
+	img->pixels = pixels;
+	img->pixel_bytes = bytes;
+	img->view = dd_image_slice_view(slice);
+	img->stand_in = true;
+	return true;
+}
 
+/* The image of an SVG's text: a copy of it, drawn when its size on the page is known, or a placeholder. */
+static wv_image* make_svg_image(dd_string text)
+{
+	wv_size size = {0, 0};
+	if (!pt_svg_size(text, &size))
+	{
+		return NULL;
+	}
 	wv_image* img = (wv_image*)dd_alloc(g_host.alloc, sizeof *img);
 	if (img == NULL)
 	{
-		dd_free(g_host.alloc, pixels, bytes);
 		return NULL;
 	}
 	memset(img, 0, sizeof *img);
 	img->alloc = g_host.alloc;
-	img->svg_pixels = pixels;
-	img->svg_bytes = bytes;
-	img->view = dd_image_slice_view(slice);
-	img->stand_in = true;
+	img->size = size;
+	bool made = false;
+	if (pt_svg_kind_of(text) == PT_SVG_UNDRAWABLE)
+	{
+		made = make_placeholder(img);
+	}
+	else
+	{
+		img->svg = (uint8_t*)dd_alloc(img->alloc, text.len);
+		made = img->svg != NULL;
+		if (made)
+		{
+			memcpy(img->svg, text.p, text.len);
+			img->svg_len = text.len;
+		}
+	}
+	if (!made)
+	{
+		dd_free(img->alloc, img, sizeof *img);
+		return NULL;
+	}
 	return img;
 }
 
-/* The image of a decoded block, which it takes. Like the stand-in, it is made with no texture, on any thread. */
+/* The image of a decoded block, which it takes. Like a drawing, it is made with no texture, on any thread. */
 static wv_image* make_image_from_block(const pf_image_block* block)
 {
 	wv_image* img = (wv_image*)dd_alloc(g_host.alloc, sizeof *img);
@@ -1132,7 +1045,8 @@ static wv_image* make_image_from_block(const pf_image_block* block)
 	img->alloc = g_host.alloc;
 	img->block = block;
 	img->view = pf_image_view(block);
-	img->stand_in = false;
+	img->size.width = img->view.width;
+	img->size.height = img->view.height;
 	return img;
 }
 
@@ -1144,7 +1058,7 @@ static void give_texture(wv_image* img)
 		return;
 	}
 	img->tex_table = pt_host_textures();
-	if (img->tex_table != NULL)
+	if (img->tex_table != NULL && img->view.pixels != NULL)
 	{
 		(void)draw_textures_put(img->tex_table, img->view, &img->tex);
 	}
@@ -1160,13 +1074,24 @@ void pt_release_image(wv_image* img)
 	{
 		draw_textures_remove(img->tex_table, img->tex);
 	}
+	for (int32_t i = 0; i < img->variant_count; ++i)
+	{
+		if (img->variants[i].tex.generation != 0 && img->tex_table != NULL)
+		{
+			draw_textures_remove(img->tex_table, img->variants[i].tex);
+		}
+	}
 	if (img->block != NULL)
 	{
 		dd_block_free(&img->block->header, img->alloc);
 	}
-	if (img->svg_pixels != NULL)
+	if (img->pixels != NULL)
 	{
-		dd_free(img->alloc, img->svg_pixels, img->svg_bytes);
+		dd_free(img->alloc, img->pixels, img->pixel_bytes);
+	}
+	if (img->svg != NULL)
+	{
+		dd_free(img->alloc, img->svg, img->svg_len);
 	}
 	dd_free(img->alloc, img, sizeof *img);
 }
@@ -1180,13 +1105,8 @@ static void host_release_image(void* ctx, wv_image* img)
 static wv_size host_image_size(void* ctx, const wv_image* img)
 {
 	(void)ctx;
-	wv_size sz = {0, 0};
-	if (img != NULL)
-	{
-		sz.width = img->view.width;
-		sz.height = img->view.height;
-	}
-	return sz;
+	const wv_size none = {0, 0};
+	return img != NULL ? img->size : none;
 }
 
 static bool host_image_stand_in(void* ctx, const wv_image* img)
@@ -1225,7 +1145,7 @@ static void decode_local_resource(wv_resource_kind kind, dd_string path, dd_aren
 		dd_string svg_text = dd_string_make(NULL, 0);
 		if (pt_read_local_file(path, PT_MAX_RESOURCE_BYTES, out, &svg_text) == DD_OK && svg_text.len != 0)
 		{
-			*image = make_svg_placeholder(svg_text);
+			*image = make_svg_image(svg_text);
 			*ok = *image != NULL;
 		}
 	}
@@ -1268,8 +1188,7 @@ pt_data_result pt_read_data_url(wv_resource_kind kind, dd_string url, dd_arena* 
 		if (res.image != NULL)
 		{
 			res.ok = true;
-			res.dimensions.width = res.image->view.width;
-			res.dimensions.height = res.image->view.height;
+			res.dimensions = res.image->size;
 		}
 		return res;
 	}
@@ -1277,12 +1196,11 @@ pt_data_result pt_read_data_url(wv_resource_kind kind, dd_string url, dd_arena* 
 	{
 		dd_block_free(&block->header, g_host.alloc);
 	}
-	res.image = make_svg_placeholder(parsed.data);
+	res.image = make_svg_image(parsed.data);
 	if (res.image != NULL)
 	{
 		res.ok = true;
-		res.dimensions.width = res.image->view.width;
-		res.dimensions.height = res.image->view.height;
+		res.dimensions = res.image->size;
 	}
 	return res;
 }
@@ -2258,15 +2176,216 @@ static void dev_draw_text(void* ctx, int x, int y, dd_string text, wv_font font,
 	}
 }
 
-static void dev_draw_image(void* ctx, const wv_image* image, wv_pos pos)
+/* Straight-alpha BGRA8 pixels in one colour, as opaque as they were. */
+static void tint_pixels(uint8_t* pixels, size_t stride, int32_t width, int32_t height, wv_color c)
 {
-	const pt_device* dev = (const pt_device*)ctx;
-	if (image == NULL || image->tex.generation == 0)
+	for (int32_t y = 0; y < height; ++y)
+	{
+		uint8_t* px = pixels + (size_t)y * stride;
+		for (int32_t x = 0; x < width; ++x, px += 4)
+		{
+			px[0] = c.blue;
+			px[1] = c.green;
+			px[2] = c.red;
+			px[3] = (uint8_t)((px[3] * c.alpha + 127) / 255);
+		}
+	}
+}
+
+static bool same_tint(const pt_image_variant* v, const wv_color* tint)
+{
+	return v->tinted == (tint != NULL) && (tint == NULL || memcmp(&v->tint, tint, sizeof *tint) == 0);
+}
+
+/* A slot for a variant of a size, made by dropping the one longest out of use if enough are kept. NULL if this
+   recording draws as many as an image may have: they cannot go until it has been drawn. */
+static pt_image_variant* variant_slot(wv_image* image, int32_t width, int32_t height)
+{
+	int64_t area = (int64_t)width * height;
+	int32_t oldest = -1;
+	for (int32_t i = 0; i < image->variant_count; ++i)
+	{
+		const pt_image_variant* v = &image->variants[i];
+		area += (int64_t)v->width * v->height;
+		if (v->used != g_host.recording && (oldest < 0 || v->used < image->variants[oldest].used))
+		{
+			oldest = i;
+		}
+	}
+	if (image->variant_count >= PT_IDLE_VARIANTS && oldest >= 0)
+	{
+		pt_image_variant* v = &image->variants[oldest];
+		if (v->tex.generation != 0)
+		{
+			draw_textures_remove(image->tex_table, v->tex);
+		}
+		return v;
+	}
+	if (image->variant_count >= PT_IMAGE_VARIANTS ||
+	    (image->variant_count >= PT_IDLE_VARIANTS && area > PT_VARIANT_MAX_AREA))
+	{
+		return NULL;
+	}
+	return &image->variants[image->variant_count++];
+}
+
+/* The alpha of a picture in out's pixels, averaged when out is the smaller. The colour is left for the tint. */
+static void copy_alpha(uint8_t* out, size_t stride, int32_t width, int32_t height, dd_image_view from)
+{
+	for (int32_t y = 0; y < height; ++y)
+	{
+		const int32_t top = (int32_t)((int64_t)y * from.height / height);
+		const int32_t bottom = (int32_t)(((int64_t)y + 1) * from.height / height);
+		for (int32_t x = 0; x < width; ++x)
+		{
+			const int32_t left = (int32_t)((int64_t)x * from.width / width);
+			const int32_t right = (int32_t)(((int64_t)x + 1) * from.width / width);
+			uint64_t sum = 0;
+			for (int32_t sy = top; sy < bottom; ++sy)
+			{
+				const uint8_t* row = from.pixels + (ptrdiff_t)sy * from.stride;
+				for (int32_t sx = left; sx < right; ++sx)
+				{
+					sum += row[(size_t)sx * 4 + 3];
+				}
+			}
+			const uint64_t n = (uint64_t)(bottom - top) * (uint64_t)(right - left);
+			out[(size_t)y * stride + (size_t)x * 4 + 3] = (uint8_t)((sum + n / 2) / n);
+		}
+	}
+}
+
+/* The texture of image at a size, tinted unless tint is null: the one made before, or a new one. The UI thread's,
+   which owns the table. */
+static draw_texture_ref image_variant(wv_image* image, int32_t width, int32_t height, const wv_color* tint)
+{
+	const draw_texture_ref none = {0};
+	if (image->svg == NULL)
+	{
+		/* A picture is scaled as it is drawn. Only one that has alpha masks anything. */
+		if (image->view.pixels == NULL || image->view.format != DD_PIXEL_BGRA8)
+		{
+			return none;
+		}
+		width = image->view.width;
+		height = image->view.height;
+	}
+	if (width <= 0 || height <= 0 || image->tex_table == NULL)
+	{
+		return none;
+	}
+	const int32_t longest = width > height ? width : height;
+	if (longest > PT_VARIANT_MAX_SIDE)
+	{
+		width = (int32_t)((int64_t)width * PT_VARIANT_MAX_SIDE / longest);
+		height = (int32_t)((int64_t)height * PT_VARIANT_MAX_SIDE / longest);
+		width = width > 0 ? width : 1;
+		height = height > 0 ? height : 1;
+	}
+	pt_image_variant* near_enough = NULL;
+	for (int32_t i = 0; i < image->variant_count; ++i)
+	{
+		pt_image_variant* v = &image->variants[i];
+		if (!same_tint(v, tint))
+		{
+			continue;
+		}
+		if (v->width == width && v->height == height)
+		{
+			v->used = g_host.recording;
+			return v->tex;
+		}
+		near_enough = v;
+	}
+	size_t stride = 0;
+	size_t bytes = 0;
+	if (!draw_surface_layout(DD_PIXEL_BGRA8, width, height, &stride, &bytes))
+	{
+		return none;
+	}
+	uint8_t* pixels = (uint8_t*)dd_alloc(image->alloc, bytes);
+	if (pixels == NULL)
+	{
+		return none;
+	}
+	pt_image_variant* v = variant_slot(image, width, height);
+	if (v == NULL)
+	{
+		dd_free(image->alloc, pixels, bytes);
+		if (near_enough == NULL)
+		{
+			return none;
+		}
+		near_enough->used = g_host.recording;
+		return near_enough->tex;
+	}
+	dd_image_slice slice;
+	bool drawn = draw_surface_make(dd_slice_u8_make(pixels, bytes), DD_PIXEL_BGRA8, width, height, &slice) == DD_OK;
+	if (image->svg != NULL)
+	{
+		drawn = drawn &&
+		        pt_svg_draw(dd_string_make(image->svg, image->svg_len), image->alloc, pixels, stride, width, height);
+	}
+	else
+	{
+		copy_alpha(pixels, stride, width, height, image->view);
+	}
+	memset(v, 0, sizeof *v);
+	v->used = g_host.recording;
+	v->width = width;
+	v->height = height;
+	v->tinted = tint != NULL;
+	if (tint != NULL)
+	{
+		v->tint = *tint;
+		tint_pixels(pixels, stride, width, height, *tint);
+	}
+	/* One with nothing to show is kept with no texture, not drawn again. */
+	if (drawn)
+	{
+		dd_image_view view = dd_image_slice_view(slice);
+		if (image->svg == NULL)
+		{
+			view.orientation = image->view.orientation;
+		}
+		if (draw_textures_put(image->tex_table, view, &v->tex) != DD_OK)
+		{
+			v->tex = none;
+		}
+	}
+	dd_free(image->alloc, pixels, bytes);
+	return v->tex;
+}
+
+static void draw_image_in(const pt_device* dev, const wv_image* image, wv_pos pos, const wv_color* tint)
+{
+	if (image == NULL)
+	{
+		return;
+	}
+	const ld_rect at = dev_rect(dev, pos);
+	draw_texture_ref tex = image->tex;
+	if (image->svg != NULL || tint != NULL)
+	{
+		/* The host made the image, and webvis only holds it for the host: its variants are the host's to change. */
+		tex = image_variant((wv_image*)(uintptr_t)image, at.right - at.left, at.bottom - at.top, tint);
+	}
+	if (tex.generation == 0)
 	{
 		return;
 	}
 	const ld_rect empty_src = {0, 0, 0, 0};
-	draw_list_image(dev->rec, image->tex, dev_rect(dev, pos), empty_src, 0, 1.0f, DRAW_SAMPLER_BILINEAR);
+	draw_list_image(dev->rec, tex, at, empty_src, 0, 1.0f, DRAW_SAMPLER_BILINEAR);
+}
+
+static void dev_draw_image(void* ctx, const wv_image* image, wv_pos pos)
+{
+	draw_image_in((const pt_device*)ctx, image, pos, NULL);
+}
+
+static void dev_draw_tinted_image(void* ctx, const wv_image* image, wv_pos pos, wv_color color)
+{
+	draw_image_in((const pt_device*)ctx, image, pos, &color);
 }
 
 static void dev_draw_ellipse(void* ctx, wv_pos pos, wv_color color, int line_width)
@@ -2296,6 +2415,7 @@ static void dev_pop_clip(void* ctx)
 
 void pt_device_init(pt_device* dev, draw_recorder* rec, ld_point origin, double zoom)
 {
+	g_host.recording++;
 	memset(dev, 0, sizeof *dev);
 	dev->rec = rec;
 	dev->origin = origin;
@@ -2304,6 +2424,7 @@ void pt_device_init(pt_device* dev, draw_recorder* rec, ld_point origin, double 
 	dev->base.fill_rect = dev_fill_rect;
 	dev->base.draw_text = dev_draw_text;
 	dev->base.draw_image = dev_draw_image;
+	dev->base.draw_tinted_image = dev_draw_tinted_image;
 	dev->base.draw_ellipse = dev_draw_ellipse;
 	dev->base.fill_ellipse = dev_fill_ellipse;
 	dev->base.push_clip = dev_push_clip;
@@ -2487,6 +2608,7 @@ void pt_host_shutdown(void)
 		g_host.word_slots = NULL;
 		g_host.word_cap = 0;
 		g_host.word_count = 0;
+		g_host.word_bytes = 0;
 	}
 	dd_arena_free(&g_host.word_arena);
 	pt_host_release_standalone();

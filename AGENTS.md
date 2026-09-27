@@ -73,11 +73,11 @@ so PowerShell waits; the wrappers do this for `layout` and console-mode `run`. O
 2. Test what the change touches: `.\dd.ps1 test-debug -R webvis-layout` (`webvis-core`, `webvis-style`,
    `webvis-scanner`, `potato-shell`, `potato_selftest`, `potato-agent`, `potato-mcp`); then
    `.\dd.ps1 test -L headless`.
-3. Sanitizers, as CI runs them: `.\dd.ps1 asan -L headless`.
+3. Sanitizers, which CI does not run: `.\dd.ps1 asan -L headless`.
 4. Format: `.\dd.ps1 fmt`.
 5. A change to an MCP tool, the view's fields or a command updates [docs/mcp.md](docs/mcp.md),
    `test_agent_commands_match_menu` in `tests/pt_shell_tests.c` and `tools/test_mcp_session.py`.
-6. Report the commands you ran, what failed, and the platforms you did not check: CI builds Windows alone.
+6. Report the commands you ran, what failed, and the platforms you did not check: CI builds Windows Release alone.
 
 ## Documents
 

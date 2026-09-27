@@ -252,13 +252,54 @@ typedef struct wv_test_recorder
 	uint32_t text_count;
 	wv_pos images[32];
 	uint32_t image_count;
+	wv_pos fills[256];
+	wv_color fill_colors[256];
+	wv_pos fill_seen[32]; /* What the clips leave of each of the first. */
+	uint32_t fill_count;
+	wv_pos clips[16];
+	uint32_t clip_count;
+	wv_pos tinted[8];
+	wv_color tints[8];
+	uint32_t tinted_count;
 } wv_test_recorder;
 
 static inline void wv_test_rec_fill_rect(void* ctx, wv_pos pos, wv_color color)
 {
-	(void)ctx;
-	(void)pos;
-	(void)color;
+	wv_test_recorder* rec = (wv_test_recorder*)ctx;
+	if (rec->fill_count < 256)
+	{
+		int64_t left = pos.x;
+		int64_t top = pos.y;
+		int64_t right = left + pos.width;
+		int64_t bottom = top + pos.height;
+		for (uint32_t i = 0; i < rec->clip_count && i < 16; i++)
+		{
+			const wv_pos c = rec->clips[i];
+			left = left > c.x ? left : c.x;
+			top = top > c.y ? top : c.y;
+			right = right < (int64_t)c.x + c.width ? right : (int64_t)c.x + c.width;
+			bottom = bottom < (int64_t)c.y + c.height ? bottom : (int64_t)c.y + c.height;
+		}
+		const wv_pos seen = {(int)left, (int)top, (int)(right - left), (int)(bottom - top)};
+		const wv_pos nothing = {0, 0, 0, 0};
+		if (rec->fill_count < 32)
+		{
+			rec->fill_seen[rec->fill_count] = right > left && bottom > top ? seen : nothing;
+		}
+		rec->fills[rec->fill_count] = pos;
+		rec->fill_colors[rec->fill_count++] = color;
+	}
+}
+
+static inline void wv_test_rec_draw_tinted_image(void* ctx, const wv_image* image, wv_pos pos, wv_color color)
+{
+	(void)image;
+	wv_test_recorder* rec = (wv_test_recorder*)ctx;
+	if (rec->tinted_count < 8)
+	{
+		rec->tinted[rec->tinted_count] = pos;
+		rec->tints[rec->tinted_count++] = color;
+	}
 }
 
 static inline void wv_test_rec_draw_text(void* ctx, int x, int y, dd_string text, wv_font font, wv_color color)
@@ -310,13 +351,17 @@ static inline void wv_test_rec_fill_ellipse(void* ctx, wv_pos pos, wv_color colo
 
 static inline void wv_test_rec_push_clip(void* ctx, wv_pos pos)
 {
-	(void)ctx;
-	(void)pos;
+	wv_test_recorder* rec = (wv_test_recorder*)ctx;
+	if (rec->clip_count < 16)
+	{
+		rec->clips[rec->clip_count] = pos;
+	}
+	rec->clip_count++;
 }
 
 static inline void wv_test_rec_pop_clip(void* ctx)
 {
-	(void)ctx;
+	((wv_test_recorder*)ctx)->clip_count--;
 }
 
 static inline void wv_test_recorder_init(wv_test_recorder* rec)
@@ -326,6 +371,7 @@ static inline void wv_test_recorder_init(wv_test_recorder* rec)
 	rec->device.fill_rect = wv_test_rec_fill_rect;
 	rec->device.draw_text = wv_test_rec_draw_text;
 	rec->device.draw_image = wv_test_rec_draw_image;
+	rec->device.draw_tinted_image = wv_test_rec_draw_tinted_image;
 	rec->device.draw_ellipse = wv_test_rec_draw_ellipse;
 	rec->device.fill_ellipse = wv_test_rec_fill_ellipse;
 	rec->device.push_clip = wv_test_rec_push_clip;

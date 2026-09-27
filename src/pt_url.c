@@ -70,7 +70,8 @@ bool pt_is_web_url(dd_string url)
 	return url.len >= 8 && ascii_ieq_n(url.p, (const uint8_t*)"https://", 8);
 }
 
-bool pt_has_scheme(dd_string text)
+/* The index of the colon that ends text's scheme, or SIZE_MAX when it has none: one letter is a drive. */
+static size_t scheme_colon(dd_string text)
 {
 	size_t colon = SIZE_MAX;
 	for (size_t i = 0; i < text.len; ++i)
@@ -83,24 +84,39 @@ bool pt_has_scheme(dd_string text)
 	}
 	if (colon == SIZE_MAX || colon < 2)
 	{
-		return false;
+		return SIZE_MAX;
 	}
 	if (!isalpha(text.p[0]))
 	{
-		return false;
+		return SIZE_MAX;
 	}
 	for (size_t i = 1; i < colon; ++i)
 	{
 		const uint8_t c = text.p[i];
 		if (!isalnum(c) && c != '+' && c != '-' && c != '.')
 		{
-			return false;
+			return SIZE_MAX;
 		}
+	}
+	return colon;
+}
+
+bool pt_is_absolute_url(dd_string url)
+{
+	return scheme_colon(url) != SIZE_MAX;
+}
+
+bool pt_has_scheme(dd_string text)
+{
+	const size_t colon = scheme_colon(text);
+	if (colon == SIZE_MAX)
+	{
+		return false;
 	}
 	size_t port_end = text.len;
 	for (size_t i = colon + 1; i < text.len; ++i)
 	{
-		if (text.p[i] == '/')
+		if (text.p[i] == '/' || text.p[i] == '?' || text.p[i] == '#')
 		{
 			port_end = i;
 			break;
@@ -342,7 +358,8 @@ static dd_string arena_concat2(dd_arena* out, dd_string a, dd_string b)
 	return dd_string_make(buf, a.len + b.len);
 }
 
-static dd_string normalize_url_path(dd_string path, dd_arena* out)
+/* Resolves the "." and ".." segments. An empty segment ("//") is part of a web address, and nothing in a file's. */
+static dd_string normalize_url_path(dd_string path, bool web, dd_arena* out)
 {
 	if (path.len == 0)
 	{
@@ -373,6 +390,11 @@ static dd_string normalize_url_path(dd_string path, dd_arena* out)
 		if (trailing_slash)
 		{
 			i++;
+		}
+		if (seg_len == 0 && web && trailing_slash)
+		{
+			buf[out_len++] = '/';
+			continue;
 		}
 		if (seg_len == 0 || (seg_len == 1 && path.p[seg_start] == '.'))
 		{
@@ -518,7 +540,7 @@ static dd_string normalize_local_join(dd_string base_dir, dd_string rel, dd_aren
 	{
 		joined[jlen++] = rel.p[i] == '\\' ? (uint8_t)'/' : rel.p[i];
 	}
-	const dd_string norm = normalize_url_path(dd_string_make(joined, jlen), out);
+	const dd_string norm = normalize_url_path(dd_string_make(joined, jlen), false, out);
 	dd_string full = arena_concat2(out, prefix, norm);
 	if (win)
 	{
@@ -587,6 +609,8 @@ static dd_string local_target(dd_string path, dd_string tail, dd_arena* out)
 
 dd_string pt_resolve_url(dd_string base, dd_string rel, dd_arena* out)
 {
+	/* The spaces around an attribute's address are not part of it. */
+	rel = txt_str_trim(rel);
 	if (rel.len == 0)
 	{
 		return dd_arena_string(out, base);
@@ -596,7 +620,7 @@ dd_string pt_resolve_url(dd_string base, dd_string rel, dd_arena* out)
 		const size_t cut = tail_index(rel);
 		return local_target(file_url_to_path(rel, out), dd_string_make(rel.p + cut, rel.len - cut), out);
 	}
-	if (pt_has_scheme(rel))
+	if (pt_is_absolute_url(rel))
 	{
 		return dd_arena_string(out, rel);
 	}
@@ -646,7 +670,7 @@ dd_string pt_resolve_url(dd_string base, dd_string rel, dd_arena* out)
 					break;
 				}
 			}
-			dd_string norm = normalize_url_path(rel_path, out);
+			dd_string norm = normalize_url_path(rel_path, true, out);
 			return arena_concat2(out, origin, arena_concat2(out, norm, rel_tail));
 		}
 		size_t base_q = base.len;
@@ -682,7 +706,7 @@ dd_string pt_resolve_url(dd_string base, dd_string rel, dd_arena* out)
 			}
 		}
 		dd_string combined = arena_concat2(out, dir, rel_path);
-		dd_string norm = normalize_url_path(combined, out);
+		dd_string norm = normalize_url_path(combined, true, out);
 		return arena_concat2(out, origin, arena_concat2(out, norm, rel_tail));
 	}
 
@@ -779,8 +803,9 @@ bool pt_is_remote_file_path(dd_string value)
 	{
 		return false;
 	}
-	/* Room for a path and the current folder before it; one that does not fit is refused. */
-	uint8_t storage[4 * PT_URL_CAP];
+	/* Room for a path and the current folder before it, within the compiler's limit on a frame; one that does not fit
+	   is refused. */
+	uint8_t storage[4 * PT_URL_CAP - 1024];
 	dd_arena scratch;
 	dd_arena_init(&scratch, dd_slice_u8_make(storage, sizeof storage));
 	const dd_string path = pt_absolute_file_path(value, &scratch);

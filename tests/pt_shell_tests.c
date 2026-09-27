@@ -12,6 +12,7 @@
 #include "libdesktop/sys/resources.h"
 #include "libdesktop/text/base64.h"
 #include "libdesktop/text/json_write.h"
+#include "libdesktop/text/strings.h"
 
 #include <math.h>
 #include <stdio.h>
@@ -1998,6 +1999,69 @@ static void test_a_rendered_file_loads_its_stylesheet_and_what_that_names(dd_tes
 	pt_app_fini();
 }
 
+/* One drawing shown at more sizes than are kept when idle is there at every one: none goes before it is drawn. */
+static void test_a_picture_shown_at_many_sizes_is_drawn_at_each(dd_test* t)
+{
+	enum
+	{
+		SIZES = 12,
+		ROW = 16
+	};
+	static const char* const names[] = {"page.html", "a.svg", "out.png"};
+	pt_app_init(t->alloc);
+	pt_test_folder folder;
+	if (!DD_EXPECT(t, test_folder_make(&folder)))
+	{
+		pt_app_fini();
+		return;
+	}
+	dd_arena arena;
+	dd_arena_init_growable(&arena, t->alloc, 64 * 1024);
+	char html[2048];
+	size_t len = (size_t)snprintf(html, sizeof html, "<!DOCTYPE html><body>");
+	for (int i = 0; i < SIZES; ++i)
+	{
+		len += (size_t)snprintf(html + len, sizeof html - len,
+		                        "<img src=a.svg style='position:absolute;left:0;top:%dpx;width:%dpx;height:%dpx'>",
+		                        i * ROW, i + 4, i + 4);
+	}
+	char* source_path = dd_arena_alloc_uninit(&arena, PT_URL_CAP, 1);
+	char* out_path = dd_arena_alloc_uninit(&arena, PT_URL_CAP, 1);
+	if (DD_EXPECT(t, source_path != NULL && out_path != NULL && test_folder_write(&folder, "page.html", html) &&
+	                     test_folder_write(&folder, "a.svg",
+	                                       "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 4 4'>"
+	                                       "<rect width='4' height='4' fill='#f00'/></svg>")))
+	{
+		pt_capture_options options;
+		memset(&options, 0, sizeof options);
+		options.source = test_folder_file(&folder, "page.html", source_path, PT_URL_CAP);
+		options.png_path = test_folder_file(&folder, "out.png", out_path, PT_URL_CAP);
+		options.width = 64;
+		options.height = SIZES * ROW;
+		DD_EXPECT_EQ_I64(t, 0, pt_run_capture(&options));
+
+		dd_pack pack = dd_pack_alloc(t->alloc);
+		const pf_image_block* shot = NULL;
+		DD_EXPECT_OK(t, pf_image_load_file(options.png_path, NULL, &pack, &arena, &shot));
+		if (shot != NULL)
+		{
+			const dd_image_view v = pf_image_view(shot);
+			if (DD_EXPECT(t, pf_image_success(shot) && v.width == 64 && v.height == SIZES * ROW))
+			{
+				for (int i = 0; i < SIZES; ++i)
+				{
+					const uint8_t* px = v.pixels + (ptrdiff_t)(i * ROW + 2) * v.stride + 2 * 4;
+					DD_EXPECT(t, px[0] == 0 && px[1] == 0 && px[2] == 255);
+				}
+			}
+			dd_block_free(&shot->header, t->alloc);
+		}
+	}
+	test_folder_remove(&folder, names, sizeof names / sizeof names[0]);
+	dd_arena_free(&arena);
+	pt_app_fini();
+}
+
 /* The decode strand's thread allocates from the test's tally too, so its counts are locked. */
 static sys_mutex decode_tally_lock;
 
@@ -2288,8 +2352,8 @@ static void test_encoded_hash_file_and_stylesheet_load(dd_test* t)
 	                     test_folder_write(&folder, "a#b.html",
 	                                       "<html><head><link rel=\"stylesheet\" href=\"a%23b.css\"></head>"
 	                                       "<body><p id=\"sec\">Encoded</p></body></html>");
-	char url[PT_URL_CAP];
-	char page_url[PT_URL_CAP + 8];
+	static char url[PT_URL_CAP];
+	static char page_url[PT_URL_CAP + 8];
 	const dd_string file = test_folder_url(&folder, "a%23b.html", url, sizeof url);
 	if (DD_EXPECT(t, written && file.len != 0))
 	{
@@ -2326,9 +2390,9 @@ static void test_web_page_reads_no_local_stylesheet(dd_test* t)
 		tui_end(&u);
 		return;
 	}
-	char css_url[PT_URL_CAP];
+	static char css_url[PT_URL_CAP];
 	const dd_string css = test_folder_url(&folder, "secret.css", css_url, sizeof css_url);
-	char html[PT_URL_CAP + 128];
+	static char html[PT_URL_CAP + 128];
 	if (DD_EXPECT(t, test_folder_write(&folder, "secret.css", "p { display: none }") && css.len != 0))
 	{
 		const int n = snprintf(html, sizeof html, "<link rel=\"stylesheet\" href=\"%s\"><p>Visible</p>", css_url);
@@ -2372,8 +2436,202 @@ static void test_local_urls_decode_once(dd_test* t)
 	dd_arena_free(&arena);
 }
 
+/* A link's address is what its scheme says, whatever follows the colon, and a typed one may be a host and its port. */
+static void test_schemes_and_ports(dd_test* t)
+{
+	DD_EXPECT(t, !pt_has_scheme((dd_string)DD_STR("localhost:8080?q=1")));
+	DD_EXPECT(t, !pt_has_scheme((dd_string)DD_STR("localhost:8080#top")));
+	dd_arena arena;
+	dd_arena_init_growable(&arena, t->alloc, 4096);
+	const dd_string base = DD_STR("https://a.test/d/p.html");
+	DD_EXPECT_STR(t, "tel:5551234", pt_resolve_url(base, (dd_string)DD_STR("tel:5551234"), &arena));
+	DD_EXPECT_STR(t, "https://a.test/d/x", pt_resolve_url(base, (dd_string)DD_STR(" \n\tx\r\n "), &arena));
+	DD_EXPECT_STR(t, "https://a.test/w//b.test/c",
+	              pt_resolve_url(base, (dd_string)DD_STR("/w/./x/..//b.test/c"), &arena));
+	DD_EXPECT_STR(t, "https://a.test/w/", pt_resolve_url(base, (dd_string)DD_STR("/w//x/../.."), &arena));
+	dd_arena_free(&arena);
+}
+
+/* Text run together on the page is one word, and the pieces a page sets apart are not. */
+static void test_visible_text_spacing(dd_test* t)
+{
+	static const struct
+	{
+		const char* html;
+		const char* text;
+	} cases[] = {
+		{"<p>po<b>ta</b>to, <i>H</i><sub>2</sub>O (<a href='x'>one</a>, two).</p>", "potato, H2O (one, two)."},
+		{"<p>\xE6\x97\xA5\xE6\x9C\xAC</p>", "\xE6\x97\xA5\xE6\x9C\xAC"},
+		{"<table><tr><td>1</td><td>2</td></tr></table>", "1 2"},
+		{"<nav style='display:flex'><a href='h'>Home</a><a href='a'>About</a></nav>", "Home About"},
+	};
+	pt_test_ui u;
+	if (!DD_EXPECT(t, tui_begin(&u, t, 1280, 800)))
+	{
+		tui_end(&u);
+		return;
+	}
+	tui_frame(&u);
+	for (size_t i = 0; i < sizeof cases / sizeof cases[0]; ++i)
+	{
+		pt_fake_page page = {200, (dd_string)DD_STR("text/html; charset=utf-8"),
+		                     dd_view_of(cases[i].html, strlen(cases[i].html))};
+		pt_set_page_fetch_for_test(fake_fetch, &page);
+		(void)pt_navigate((dd_string)DD_STR("https://example.test/text"), false);
+		pt_set_page_fetch_for_test(NULL, NULL);
+		tui_sweep(&u);
+		tui_frame(&u);
+		if (!DD_EXPECT(t, pt_app()->page.doc != NULL))
+		{
+			continue;
+		}
+		dd_arena arena;
+		dd_arena_init_growable(&arena, t->alloc, 16 * 1024);
+		const pt_visible_text shown = pt_collect_visible_text(wv_document_root(pt_app()->page.doc), &arena);
+		DD_EXPECT_STR(t, cases[i].text, txt_str_trim(shown.text));
+		dd_arena_free(&arena);
+	}
+	tui_end(&u);
+}
+
+/* Leaving while a page is still loading keeps the scroll of the page shown out of the entry that is loading. */
+static void test_loading_page_takes_no_scroll(dd_test* t)
+{
+	pt_test_ui u;
+	if (!DD_EXPECT(t, tui_begin(&u, t, 1280, 800)))
+	{
+		tui_end(&u);
+		return;
+	}
+	pt_navigate((dd_string)DD_STR("res://test.htm"), false);
+	tui_frame(&u);
+	pt_app_state* a = pt_app();
+	a->page.scroll_y = 37;
+	bool requested = false;
+	pt_set_page_fetch_for_test(record_fetch, &requested);
+	(void)pt_navigate((dd_string)DD_STR("https://example.test/page"), false);
+	const size_t loading = a->history_pos;
+	const int32_t before = a->history[loading].scroll_y;
+	DD_EXPECT(t, a->page_loading && before != 37);
+	DD_EXPECT_EQ_I64(t, 37, a->history[loading - 1].scroll_y);
+	(void)pt_navigate((dd_string)DD_STR("https://example.test/page2"), false);
+	pt_set_page_fetch_for_test(NULL, NULL);
+	DD_EXPECT_EQ_I64(t, before, a->history[loading].scroll_y);
+	tui_end(&u);
+}
+
+/* A title too long to hold is cut between characters. */
+static void test_long_title_is_cut_between_characters(dd_test* t)
+{
+	pt_test_ui u;
+	if (!DD_EXPECT(t, tui_begin(&u, t, 1280, 800)))
+	{
+		tui_end(&u);
+		return;
+	}
+	char title[PT_TITLE_CAP + 8];
+	for (size_t i = 0; i + 1 < sizeof title; i += 2)
+	{
+		title[i] = '\xC3';
+		title[i + 1] = '\xA9';
+	}
+	pt_show_title(dd_string_make((const uint8_t*)title, sizeof title));
+	DD_EXPECT_EQ_U64(t, (PT_TITLE_CAP - 1) & ~(size_t)1, strlen(pt_app()->page_title));
+	tui_end(&u);
+}
+
+/* The pixel at x, y of an SVG drawn 20 by 20, as 0xAARRGGBB. */
+static uint32_t svg_pixel(dd_test* t, const char* svg, int32_t x, int32_t y)
+{
+	static uint32_t pixels[20 * 20];
+	memset(pixels, 0, sizeof pixels);
+	(void)pt_svg_draw(dd_string_cstr(svg), t->alloc, (uint8_t*)pixels, 20 * sizeof pixels[0], 20, 20);
+	return pixels[y * 20 + x];
+}
+
+static void test_svg_drawing(dd_test* t)
+{
+	static const struct
+	{
+		const char* svg;
+		int32_t x, y;
+		uint32_t want;
+	} cases[] = {
+		{"<svg viewBox='0 0 10 10'><rect width='10' height='5' fill='#f0f'/></svg>", 10, 5, 0xFFFF00FFu},
+		{"<svg viewBox='0 0 10 10'><rect width='10' height='5' fill='#f0f'/></svg>", 10, 15, 0},
+		{"<svg viewBox='0 0 10 10'><path d='M0 0h10v10H0zM2 2v6h6V2z'/></svg>", 10, 10, 0},
+		{"<svg viewBox='0 0 10 10'><path d='M0 0h10v10H0zM2 2h6v6H2z'/></svg>", 10, 10, 0xFF000000u},
+		{"<svg viewBox='0 0 10 10'><path fill-rule='evenodd' d='M0 0h10v10H0zM2 2h6v6H2z'/></svg>", 10, 10, 0},
+		{"<svg viewBox='0 0 10 10' color='#123456'><circle cx='5' cy='5' r='4' fill='currentColor'/></svg>", 10, 10,
+	     0xFF123456u},
+		{"<svg viewBox='0 0 10 10' fill='none' stroke='red' stroke-width='4'><path d='M0 5h10'/></svg>", 10, 10,
+	     0xFFFF0000u},
+		{"<svg viewBox='0 0 10 10'><style>.a{fill:#00f}</style><g transform='translate(5 5)'>"
+	     "<path class='a' d='M0 0h5v5h-5z'/></g></svg>",
+	     15, 15, 0xFF0000FFu},
+		{"<svg viewBox='0 0 10 10'><defs><g id='a'><rect width='4' height='4' fill='lime'/></g></defs>"
+	     "<use href='#a' x='5' y='5'/></svg>",
+	     14, 14, 0xFF00FF00u},
+		{"<svg viewBox='0 0 10 10'><defs><rect width='10' height='10'/></defs></svg>", 10, 10, 0},
+	};
+	for (size_t i = 0; i < sizeof cases / sizeof cases[0]; ++i)
+	{
+		DD_EXPECT_EQ_U64(t, cases[i].want, svg_pixel(t, cases[i].svg, cases[i].x, cases[i].y));
+	}
+	/* A drawing that multiplies itself stops at its budget. */
+	(void)svg_pixel(t,
+	                "<svg><g id='a'><use href='#b'/><use href='#b'/><use href='#b'/></g>"
+	                "<g id='b'><use href='#a'/><use href='#a'/><use href='#a'/></g></svg>",
+	                0, 0);
+	DD_EXPECT_EQ_U64(t, 0, svg_pixel(t, "<svg viewBox='0 0 1e-30 1e300'><path d='M1e30 1e999A1 1 0 1", 0, 0));
+}
+
+/* Long selectors against many shapes stop at the budget too: the rectangle after them is not reached. */
+static void test_svg_stylesheet_is_charged(dd_test* t)
+{
+	enum
+	{
+		RULES = 128,
+		SELECTOR = 4096
+	};
+	static const int shapes[] = {1, 2000};
+	const size_t size = 256 + RULES * (SELECTOR + 8) + (size_t)shapes[1] * 4;
+	char* svg = (char*)dd_alloc(t->alloc, size);
+	if (!DD_EXPECT(t, svg != NULL))
+	{
+		return;
+	}
+	size_t len = (size_t)snprintf(svg, size, "<svg viewBox='0 0 10 10'><style>");
+	for (int i = 0; i < RULES; ++i)
+	{
+		for (int k = 0; k < SELECTOR / 2; ++k)
+		{
+			svg[len++] = 'q';
+			svg[len++] = ',';
+		}
+		svg[len++] = 'q';
+		svg[len++] = '{';
+		svg[len++] = '}';
+	}
+	len += (size_t)snprintf(svg + len, size - len, "</style>");
+	for (size_t k = 0; k < sizeof shapes / sizeof shapes[0]; ++k)
+	{
+		size_t end = len;
+		for (int i = 0; i < shapes[k]; ++i)
+		{
+			memcpy(svg + end, "<g/>", 4);
+			end += 4;
+		}
+		(void)snprintf(svg + end, size - end, "<rect width='10' height='10'/></svg>");
+		DD_EXPECT_EQ_U64(t, k == 0 ? 0xFF000000u : 0, svg_pixel(t, svg, 10, 10));
+	}
+	dd_free(t->alloc, svg, size);
+}
+
 static const dd_test_case pt_shell_cases[] = {
 	{"has_scheme", test_has_scheme},
+	{"svg_drawing", test_svg_drawing},
+	{"svg_stylesheet_is_charged", test_svg_stylesheet_is_charged},
 	{"same_document", test_same_document},
 	{"is_switch", test_is_switch},
 	{"address_suggestions", test_address_suggestions},
@@ -2416,6 +2674,7 @@ static const dd_test_case pt_shell_cases[] = {
 	{"scrollbar_gutter_is_scaled_once", test_scrollbar_gutter_is_scaled_once},
 	{"a_rendered_file_loads_its_stylesheet_and_what_that_names",
      test_a_rendered_file_loads_its_stylesheet_and_what_that_names},
+	{"a_picture_shown_at_many_sizes_is_drawn_at_each", test_a_picture_shown_at_many_sizes_is_drawn_at_each},
 	{"a_decode_for_a_replaced_document_reaches_nothing", test_a_decode_for_a_replaced_document_reaches_nothing},
 	{"long_address_is_refused_at_entry", test_long_address_is_refused_at_entry},
 	{"history_navigation_copies_its_target", test_history_navigation_copies_its_target},
@@ -2424,6 +2683,10 @@ static const dd_test_case pt_shell_cases[] = {
 	{"encoded_hash_file_and_stylesheet_load", test_encoded_hash_file_and_stylesheet_load},
 	{"web_page_reads_no_local_stylesheet", test_web_page_reads_no_local_stylesheet},
 	{"local_urls_decode_once", test_local_urls_decode_once},
+	{"schemes_and_ports", test_schemes_and_ports},
+	{"visible_text_spacing", test_visible_text_spacing},
+	{"loading_page_takes_no_scroll", test_loading_page_takes_no_scroll},
+	{"long_title_is_cut_between_characters", test_long_title_is_cut_between_characters},
 };
 
 const dd_test_suite pt_shell_suite = {
