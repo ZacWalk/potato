@@ -6,6 +6,8 @@
 #pragma once
 #include "core.h"
 #include "element.h"
+#include "layout_box.h"
+#include "display_list.h"
 
 namespace webvis
 {
@@ -178,6 +180,21 @@ namespace webvis
 		host& m_host;
 
 		std::shared_ptr<element> m_root;
+		// The boxes m_root generated in the last cascade. Declared after the root, so it goes first.
+		std::unique_ptr<layout_box> m_layout_root;
+		// The box tree has to be built again before the next layout: an element was restyled since.
+		bool m_layout_tree_dirty = true;
+		// Bumped when what every layout reads from the document changes - the viewport - so no box's memo of its
+		// last layout holds any more.
+		int m_layout_epoch = 0;
+		// A restyle changed what layout makes of some boxes: the next draw lays the page out again first, at the
+		// width the last layout had.
+		bool m_layout_needed = false;
+		int m_last_render_width = 0;
+		// What the last paint walk recorded; it views the box tree's text, so it goes with the tree. Recorded again
+		// before the next draw once a layout, a restyle or an image that arrived changes what paint would draw.
+		display_list m_display_list;
+		bool m_display_list_dirty = true;
 		std::map<std::string, font_item, ltstr> m_fonts;
 		std::mutex m_fonts_mutex;
 		css m_styles;
@@ -195,10 +212,87 @@ namespace webvis
 		std::string m_cursor;
 		std::string m_base_path;
 
-		// UI thread only: set while a coalesced restyle is already queued.
-		bool m_restyle_pending = false;
+		// UI thread only: the cascade has to run again before the next layout, because the tree, a stylesheet or the
+		// media the lists were evaluated against changed.
+		bool m_styles_dirty = true;
+		// What the media lists were last evaluated against.
+		media_features m_media;
+		// Stylesheets in document order: each <style> and <link> takes the next as the parser meets it, so a sheet
+		// that arrives late still cascades in the place it was named.
+		int m_next_sheet = 1;
+
+	public:
+		// How many elements the last cascade gave a computed style of their own, and how many shared one.
+		struct style_counts
+		{
+			int computed = 0;
+			int shared = 0;
+		};
+		style_counts m_style_counts;
+
+		// The computed styles of one cascade, by what decides them: the parent's style, the kind of element and the
+		// declarations that won. An element decided by the same shares the style resolved first. The key holds its
+		// parent's style, so no freed style's address can come to stand for another's.
+		struct style_key
+		{
+			std::shared_ptr<const computed_style> parent;
+			int type = 0;
+			std::vector<const declaration*> values;
+
+			bool operator==(const style_key& other) const
+			{
+				return parent == other.parent && type == other.type && values == other.values;
+			}
+		};
+		struct style_key_hash
+		{
+			size_t operator()(const style_key& key) const
+			{
+				size_t hash = std::hash<const void*>()(key.parent.get()) ^ static_cast<size_t>(key.type) * 0x9E3779B9u;
+				for (const auto* value : key.values) hash = hash * 31 + std::hash<const void*>()(value);
+				return hash;
+			}
+		};
+		std::unordered_map<style_key, std::shared_ptr<const computed_style>, style_key_hash> m_style_cache;
+
+		// The styles of the boxes no element generates, by the style of the element they are in and their display:
+		// anonymous_style(). Built with the box tree.
+		struct anonymous_entry
+		{
+			std::shared_ptr<const computed_style> parent;
+			std::shared_ptr<const computed_style> style;
+		};
+		std::map<std::pair<const computed_style*, int>, anonymous_entry> m_anonymous_styles;
+
+	private:
 
 		std::map<std::string, image_ptr, ltstr> m_images;
+
+		// Measured text by font: a page repeats its words, and measuring through the host is the dearest step of
+		// styling a text node. Fonts are never destroyed while the document lives, so a handle stays a valid key.
+		// Looked up by a view of the text, so a word measured before costs no copy.
+		struct measured_key_hash
+		{
+			using is_transparent = void;
+			size_t operator()(const std::pair<font_handle, std::string_view>& key) const
+			{
+				return std::hash<std::string_view>()(key.second) ^ (std::hash<font_handle>()(key.first) * 31);
+			}
+			size_t operator()(const std::pair<font_handle, std::string>& key) const
+			{
+				return (*this)(std::pair<font_handle, std::string_view>(key.first, key.second));
+			}
+		};
+		struct measured_key_equal
+		{
+			using is_transparent = void;
+			template <class A, class B> bool operator()(const A& a, const B& b) const
+			{
+				return a.first == b.first && std::string_view(a.second) == std::string_view(b.second);
+			}
+		};
+		std::unordered_map<std::pair<font_handle, std::string>, int, measured_key_hash, measured_key_equal>
+			m_text_widths;
 
 	public:
 		document(view_host& view);
@@ -213,9 +307,16 @@ namespace webvis
 
 		web_color get_def_color() { return m_def_color; }
 
-		static int cvt_units(const std::string& str, int fontSize, bool* is_percent = nullptr);
-		static int cvt_units(css_length& val, int fontSize, int size = 0);
-		static int pt_to_px(int pt);
+		// Runs the cascade if anything it depends on changed: the tree, a stylesheet, or a media query's answer for
+		// the viewport set with client_pos. render() calls it; a caller timing the phases calls it first.
+		void update_styles_if_needed();
+
+		// A CSS length in pixels: em against font_size, rem against the root's, the viewport units against the
+		// viewport set with client_pos, and a percentage of size.
+		int cvt_units(const std::string& str, int fontSize, bool* is_percent = nullptr) const;
+		int cvt_units(css_length& val, int fontSize, int size = 0) const;
+		// Points to CSS pixels, at the CSS reference of 96 to the inch, whatever the screen's density.
+		static int pt_to_px(float pt);
 
 		int width() const;
 		int height() const;
@@ -233,20 +334,57 @@ namespace webvis
 		// that id, or an <a> with that name. -1 when nothing visible matches.
 		int anchor_top(std::string_view name) const;
 
+		// Document-space box of the first word of the first visible link whose text contains `text`: where a
+		// pointer clicks it. Empty when there is none.
+		position link_box(std::string_view text) const;
+
+		// Where each match of `needle` in the page's text lies, in reading order, as find in page shows them: the
+		// boxes of the words a match spans, each cut to its matched part, in document space. Case is ignored for
+		// ASCII letters, and a match never runs from one line into the next unless a space joins them.
+		std::vector<std::vector<position>> find_text(std::string_view needle);
+
 		element* root() { return m_root.get(); };
+		layout_box* layout_root() { return m_layout_root.get(); }
+		// The next layout builds the box tree again, and the next draw records the display list again: an element's
+		// style changed since the last.
+		void request_layout_tree()
+		{
+			m_layout_tree_dirty = true;
+			m_display_list_dirty = true;
+		}
+		// What the last draw replayed: the paint walk's record of the last layout.
+		const display_list& paint_list() const { return m_display_list; }
+		// A box's memo of its last layout holds only in the epoch that made it.
+		int layout_epoch() const { return m_layout_epoch; }
+		// The boxes catch up with a restyle of el's subtree: a repaint, a relayout of what changed, or a new box
+		// tree, as the change needs.
+		void restyled(element& el);
+		// How many boxes the last layout laid out, and how many it put back as an earlier layout left them.
+		struct layout_counts
+		{
+			int laid_out = 0;
+			int reused = 0;
+		};
+		layout_counts m_layout_counts;
 		void add_fixed_box(const position& pos);
 		void add_media_list(const std::shared_ptr<media_query_list>& list);
 		const std::string& url() const { return m_url; };
 
 		void set_caption(const std::string& caption);
+		const std::string& caption() const { return m_caption; }
 		void set_base_url(const std::string& base_url);
 		void link(const element* el);
-		void import_css(const std::string& url, const std::string& baseurl, const std::string& media = empty);
+		// The position in document order a stylesheet about to be named takes; see m_next_sheet.
+		int next_sheet() { return m_next_sheet++; }
+		void import_css(const std::string& url, const std::string& baseurl, const std::string& media = empty,
+		                int sheet = 0);
 		void on_anchor_click(const std::string& url, element* el);
 		void set_cursor(const std::string& cursor);
 		const std::string& cursor() const { return m_cursor; }
 
 		bool is_image_cached(const std::string& src, const std::string& baseurl);
+		// The URL an image is loaded and found by: src against base, or the document's base when that is empty.
+		std::string image_url(const std::string& src, const std::string& base) const;
 		void load_image(const std::string& url, const std::string& base);
 		image_ptr find_image(const std::string& url);
 		image_ptr find_image(const std::string& url, const std::string& base);
@@ -254,8 +392,14 @@ namespace webvis
 		int text_width(std::string_view text, font_handle hFont);
 
 		position client_pos() const { return m_client_pos; };
-		void client_pos(const position& pos) { m_client_pos = pos; };
-		void get_media_features(media_features& media);
+		void client_pos(const position& pos)
+		{
+			if (pos.x != m_client_pos.x || pos.y != m_client_pos.y || pos.width != m_client_pos.width ||
+			    pos.height != m_client_pos.height)
+				++m_layout_epoch;
+			m_client_pos = pos;
+		}
+		void get_media_features(media_features& media) const;
 
 		static int get_default_font_size() { return 16; }
 
@@ -266,7 +410,8 @@ namespace webvis
 		}
 
 		void set_root(std::unique_ptr<element> r);
-		void add_stylesheet(const std::string& text, const std::string& baseurl, const std::string& media);
+		void add_stylesheet(const std::string& text, const std::string& baseurl, const std::string& media,
+		                    int sheet = 0);
 
 		// Parse `bytes` (raw, any encoding) as the document source. The decoded
 		// UTF-8 text is retained for the lifetime of the document so the DOM can
@@ -282,7 +427,11 @@ namespace webvis
 
 		bool update_media_lists(const media_features& features);
 		void update_styles(element* root_el);
-		void apply_stylesheet();
+		void build_layout_tree();
+		void record_display_list();
+		// The element under a point: where pointer events go.
+		element* element_at(int x, int y, int client_x, int client_y);
+		// A stylesheet arrived: the next layout restyles, however many more arrive before it.
 		void request_restyle();
 	};
 

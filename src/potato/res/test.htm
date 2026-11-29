@@ -83,8 +83,8 @@
     </style>
 </head>
 <body>
-<h1>&#127813; <span class="spud">Potato</span></h1>
-<p class="tagline">A small Win32 web browser with its own HTML and CSS engine.</p>
+<h1>&#129364; <span class="spud">Potato</span></h1>
+<p class="tagline">A small web browser with its own HTML and CSS engine.</p>
 
 <h2>Bookmarks</h2>
 <ul class="links">
@@ -104,17 +104,17 @@
 
 <h2>About Potato</h2>
 <p>
-    Potato is a lightweight web browser written in C++ for Windows. It does not embed a third-party
+    Potato is a web browser written in C++20 for Windows and Linux. It does not embed a third-party
     web view: every part of the rendering pipeline &mdash; the HTML
     <a href="https://en.wikipedia.org/wiki/Lexical_analysis">tokenizer</a>,
-    the <a href="https://en.wikipedia.org/wiki/Cascading_Style_Sheets">CSS</a> engine, the box-model
-    layout, and the GDI+ painter &mdash; is implemented from scratch in around ten source files.
+    the <a href="https://en.wikipedia.org/wiki/Cascading_Style_Sheets">CSS</a> engine, the layout and
+    the painting &mdash; is written from scratch, in its own engine, libwebvis.
 </p>
 <p>
-    Networking is provided by an asynchronous
-    <a href="https://learn.microsoft.com/en-us/windows/win32/winhttp/winhttp-start-page">WinHTTP</a>
-    client. Pages, stylesheets and images are downloaded in parallel; results are marshalled back to
-    the UI thread through a small task queue, so the browser stays responsive while a page is loading.
+    Pages, stylesheets and images are downloaded in parallel through
+    <a href="https://github.com/ZacWalk/libdesktop">libdesktop</a>'s asynchronous HTTP services;
+    results are marshalled back to the UI thread through a small task queue, so the browser stays
+    responsive while a page is loading.
 </p>
 <p>
     The selector matcher buckets every CSS rule by its rightmost compound selector (id, class or

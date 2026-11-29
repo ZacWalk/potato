@@ -47,6 +47,193 @@ namespace webvis
 		return std::string::npos;
 	}
 
+	namespace
+	{
+		// A calc() value as a sum of terms, each in its own unit: a length mixes them freely, and only resolve_calc
+		// knows what an em or a vw is.
+		struct calc_sum
+		{
+			float number = 0;
+			float percent = 0;
+			float px = 0;
+			float em = 0;
+			float rem = 0;
+			float vw = 0;
+			float vh = 0;
+			// Holds a length or a percentage, not only a number.
+			bool dimension = false;
+
+			void add(const calc_sum& other, const float sign)
+			{
+				number += sign * other.number;
+				percent += sign * other.percent;
+				px += sign * other.px;
+				em += sign * other.em;
+				rem += sign * other.rem;
+				vw += sign * other.vw;
+				vh += sign * other.vh;
+				dimension = dimension || other.dimension;
+			}
+
+			void scale(const float factor)
+			{
+				number *= factor;
+				percent *= factor;
+				px *= factor;
+				em *= factor;
+				rem *= factor;
+				vw *= factor;
+				vh *= factor;
+			}
+		};
+
+		class calc_reader
+		{
+			std::string_view m_text;
+			size_t m_pos = 0;
+
+			void skip_space()
+			{
+				while (m_pos < m_text.size() && isspace(static_cast<unsigned char>(m_text[m_pos]))) ++m_pos;
+			}
+
+			bool factor(calc_sum& out)
+			{
+				skip_space();
+				if (m_pos >= m_text.size()) return false;
+
+				if (m_text[m_pos] == '(' ||
+				    (m_text.size() - m_pos >= 5 && nicmp(m_text.data() + m_pos, "calc(", 5) == 0))
+				{
+					m_pos = m_text.find('(', m_pos) + 1;
+					if (!sum(out)) return false;
+					skip_space();
+					if (m_pos >= m_text.size() || m_text[m_pos] != ')') return false;
+					++m_pos;
+					return true;
+				}
+
+				const auto start = m_pos;
+				if (m_text[m_pos] == '+' || m_text[m_pos] == '-') ++m_pos;
+				while (m_pos < m_text.size() &&
+				       (isdigit(static_cast<unsigned char>(m_text[m_pos])) || m_text[m_pos] == '.'))
+					++m_pos;
+				const std::string number(m_text.substr(start, m_pos - start));
+				char* end = nullptr;
+				const float value = strtof(number.c_str(), &end);
+				if (end == number.c_str()) return false;
+
+				const auto unit_start = m_pos;
+				while (m_pos < m_text.size() &&
+				       (isalpha(static_cast<unsigned char>(m_text[m_pos])) || m_text[m_pos] == '%'))
+					++m_pos;
+				const auto unit = m_text.substr(unit_start, m_pos - unit_start);
+
+				out = {};
+				out.dimension = !unit.empty();
+				if (unit.empty()) out.number = value;
+				else if (unit == "%") out.percent = value;
+				else
+				{
+					switch (static_cast<css_units>(value_index(unit, css_units_strings, css_units_none)))
+					{
+					case css_units_em: out.em = value; break;
+					case css_units_rem: out.rem = value; break;
+					case css_units_vw: out.vw = value; break;
+					case css_units_vh: out.vh = value; break;
+					case css_units_vmin:
+					case css_units_vmax: out.vw = value; break;
+					case css_units_none: return false;
+					default:
+						out.px = css_length::resolve_term_to_px(value, static_cast<css_units>(
+																		   value_index(unit, css_units_strings,
+						                                                               css_units_none)));
+						break;
+					}
+				}
+				return true;
+			}
+
+			bool product(calc_sum& out)
+			{
+				if (!factor(out)) return false;
+				while (true)
+				{
+					skip_space();
+					if (m_pos >= m_text.size() || (m_text[m_pos] != '*' && m_text[m_pos] != '/')) return true;
+					const bool divide = m_text[m_pos++] == '/';
+					calc_sum right;
+					if (!factor(right)) return false;
+					// One side of a product is a plain number, and a divisor always is.
+					if (divide)
+					{
+						if (right.dimension || right.number == 0) return false;
+						out.scale(1.0f / right.number);
+					}
+					else if (!right.dimension)
+					{
+						out.scale(right.number);
+					}
+					else if (!out.dimension)
+					{
+						right.scale(out.number);
+						out = right;
+					}
+					else return false;
+				}
+			}
+
+		public:
+			explicit calc_reader(const std::string_view text) : m_text(text) {}
+
+			bool sum(calc_sum& out)
+			{
+				if (!product(out)) return false;
+				while (true)
+				{
+					skip_space();
+					if (m_pos >= m_text.size() || (m_text[m_pos] != '+' && m_text[m_pos] != '-')) return true;
+					const float sign = m_text[m_pos++] == '-' ? -1.0f : 1.0f;
+					calc_sum right;
+					if (!product(right)) return false;
+					out.add(right, sign);
+				}
+			}
+
+			bool at_end()
+			{
+				skip_space();
+				return m_pos >= m_text.size();
+			}
+		};
+	}
+
+	void css_length::parse_calc(const std::string& str)
+	{
+		m_is_calc = true;
+		m_is_predefined = true;
+		m_calc_percent = 0;
+		m_calc_fixed = 0;
+		m_calc_em = m_calc_rem = m_calc_vw = m_calc_vh = 0;
+
+		const auto open = str.find('(');
+		if (open == std::string::npos) return;
+		const auto close = find_close_bracket(str, open);
+		if (close == std::string::npos) return;
+
+		calc_reader reader(std::string_view(str).substr(open + 1, close - open - 1));
+		calc_sum value;
+		if (!reader.sum(value) || !reader.at_end()) return;
+
+		// A bare number in a length context is pixels, as the old reader took it.
+		m_calc_percent = value.percent;
+		m_calc_fixed = value.px + value.number + (value.em + value.rem) * 16.0f;
+		m_calc_em = value.em;
+		m_calc_rem = value.rem;
+		m_calc_vw = value.vw;
+		m_calc_vh = value.vh;
+	}
+
 	static inline const char* next_delim(const char* text, const char d)
 	{
 		while (*text)

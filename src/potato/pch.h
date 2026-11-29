@@ -5,8 +5,6 @@
 
 #pragma once
 
-#include "targetver.h"
-
 #include <algorithm>
 #include <cassert>
 #include <chrono>

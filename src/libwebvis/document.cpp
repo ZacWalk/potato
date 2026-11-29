@@ -882,6 +882,50 @@ namespace webvis
 				if (verbose) std::cout << std::format("  {} {}: {}\n", type, ok ? "loaded" : "failed", url);
 			}
 		};
+
+		// A device that keeps what paint asked of it, for the tests to read.
+		struct recording_device final : device_context
+		{
+			std::vector<position> discs;
+			std::vector<std::string> texts;
+			// Where each text was drawn, by its text.
+			std::map<std::string, position, std::less<>> text_at;
+			std::vector<position> images;
+
+			void fill_rect(const position&, const web_color&) override {}
+
+			void draw_text(const int x, const int y, const std::string_view text, font_handle,
+			               const web_color&) override
+			{
+				texts.emplace_back(text);
+				text_at[std::string(text)] = position(x, y, 0, 0);
+			}
+
+			void draw_image(const image_ptr&, const position& pos) override { images.push_back(pos); }
+
+			void draw_ellipse(const position&, const web_color&, int) override {}
+
+			void fill_ellipse(const position& pos, const web_color&) override { discs.push_back(pos); }
+
+			void push_clip(const position&) override {}
+
+			void pop_clip() override {}
+		};
+
+		// Lays out a snippet 400 pixels wide and paints it into a recording device.
+		recording_device should_paint(const std::string& html)
+		{
+			silent_view view;
+			const auto doc = document::create_from_bytes(view, "https://example.invalid/", html, "text/html");
+			const position client(0, 0, 400, 300);
+			doc->client_pos(client);
+			doc->render(400);
+
+			recording_device device;
+			renderer r(device, client);
+			doc->draw(r, 0, 0, &client);
+			return device;
+		}
 	}
 
 	// Runs parse -> cascade -> layout with no window and no message loop, so no
@@ -895,12 +939,13 @@ namespace webvis
 
 		const auto t0 = std::chrono::steady_clock::now();
 		const auto doc = document::create_from_bytes(view, "https://example.invalid/", html, "text/html");
-		const auto t1 = std::chrono::steady_clock::now();
-
 		if (!doc) return result;
 
 		const position client_pos(0, 0, width, height);
 		doc->client_pos(client_pos);
+		doc->update_styles_if_needed();
+		const auto t1 = std::chrono::steady_clock::now();
+
 		doc->render(width);
 		const auto t2 = std::chrono::steady_clock::now();
 
@@ -926,35 +971,77 @@ namespace webvis
 		doc->render(width);
 
 		position found;
-		std::function<bool(const element*, int, int)> visit =
-			[&](const element* el, const int parent_x, const int parent_y)
+		std::function<bool(const layout_box*, int, int)> visit =
+			[&](const layout_box* el, const int parent_x, const int parent_y)
 		{
 			const int x = parent_x + el->left();
 			const int y = parent_y + el->top();
 
-			if (el->get_attr("id") == id)
+			if (el->attr("id") == id)
 			{
 				found = position(x, y, el->width(), el->height());
 				return true;
 			}
 
+			// A child's box is relative to its parent's content box.
+			const int content_x = x + el->content_margins_left();
+			const int content_y = y + el->content_margins_top();
 			for (size_t i = 0; i < el->get_children_count(); ++i)
-				if (visit(el->get_child(static_cast<int>(i)), x, y)) return true;
+				if (visit(el->get_child(static_cast<int>(i)), content_x, content_y)) return true;
 
 			return false;
 		};
 
-		visit(doc->root(), 0, 0);
+		visit(doc->layout_root(), 0, 0);
 		return found;
 	}
 
 	// Layout regressions on real pages. The fixtures are large and live outside the
 	// source tree, so a machine without them runs the rest of the suite instead.
 	// These sizes are a change detector, not a statement that the page is correct.
+	// They hold where text measures as it did when they were recorded, in Windows'
+	// fonts, which a line in each family the pages fall back on tells apart.
+	static bool measures_as_recorded()
+	{
+		static const bool same = []
+		{
+			const std::string html =
+				"<html><body>"
+				"<span id=serif style='display:inline-block'>Hamburgefonstiv 0123456789</span>"
+				"<span id=sans style='display:inline-block;font-family:sans-serif'>Hamburgefonstiv 0123456789</span>"
+				"<span id=mono style='display:inline-block;font-family:monospace'>Hamburgefonstiv 0123456789</span>"
+				"<span id=bold style='display:inline-block;font-family:sans-serif;font-weight:bold'>"
+				"Hamburgefonstiv 0123456789</span>"
+				"<span id=other style='display:inline-block;font-family:no-such-family'>Hamburgefonstiv 0123456789</span>"
+				"</body></html>";
+
+			struct recorded_box
+			{
+				const char* id;
+				int width;
+				int height;
+			};
+			constexpr recorded_box recorded[] = {{"serif", 196, 18},
+			                                     {"sans", 215, 18},
+			                                     {"mono", 229, 19},
+			                                     {"bold", 226, 18},
+			                                     {"other", 196, 18}};
+
+			return std::ranges::all_of(recorded, [&](const recorded_box& r)
+			{
+				const auto box = layout_html_headless_probe(html, 1902, r.id);
+				return box.width == r.width && box.height == r.height;
+			});
+		}();
+		return same;
+	}
+
 	static void should_lay_out_fixture(const char* name, const int expect_w, const int expect_h)
 	{
 		const auto html = get_file_contents(std::string("test-files/") + name);
 		if (html.empty()) return;
+		if (!measures_as_recorded())
+			throw test_skipped{"this host's fonts measure otherwise than those it was recorded in"};
 
 		const auto r = layout_html_headless(html, 1902, 896);
 		should::equal(expect_w, r.width, (std::string(name) + " width").c_str());
@@ -966,6 +1053,22 @@ namespace webvis
 	static position should_box_of(const std::string& html, const char* id, const int width = 1000)
 	{
 		return layout_html_headless_probe(html, width, id);
+	}
+
+	// The first element in the tree carrying the given id.
+	static element* element_with_id(element* root, const std::string_view id)
+	{
+		if (!root || root->is_text_node()) return nullptr;
+		if (root->get_attr("id") == id) return root;
+		for (size_t i = 0; i < root->get_children_count(); ++i)
+			if (auto* found = element_with_id(root->get_child(static_cast<int>(i)), id)) return found;
+		return nullptr;
+	}
+
+	// The width of the box an element generated: none when it generated none.
+	static int box_width(const element* el)
+	{
+		return el && el->box() ? el->box()->width() : 0;
 	}
 
 	// Lays out a snippet and hands the element carrying the given id to `check`,
@@ -1014,13 +1117,13 @@ namespace webvis
 			{
 				position result;
 				bool found = false;
-				std::function<void(const element*, int, int)> visit =
-					[&](const element* el, const int parent_x, const int parent_y)
+				std::function<void(const layout_box*, int, int)> visit =
+					[&](const layout_box* el, const int parent_x, const int parent_y)
 				{
 					if (found) return;
 					const int x = parent_x + el->left();
 					const int y = parent_y + el->top();
-					if (el->get_attr("data-probe") == key)
+					if (el->attr("data-probe") == key)
 					{
 						result = position(x, y, el->width(), el->height());
 						found = true;
@@ -1029,7 +1132,7 @@ namespace webvis
 					for (size_t index = 0; index < el->get_children_count(); ++index)
 						visit(el->get_child(static_cast<int>(index)), x, y);
 				};
-				visit(doc->root(), 0, 0);
+				visit(doc->layout_root(), 0, 0);
 				return result;
 			};
 			const std::vector<position> first_sections = {probe_box("page"),
@@ -1055,13 +1158,19 @@ namespace webvis
 			should::equal(first_height, doc->height(), "repeated document height");
 		});
 
+		// Recorded sizes: a change detector. Re-record one deliberately, saying why it moved.
 		t.register_test("Layout: wikipedia main page",
-		                [] { should_lay_out_fixture("wikipedia-main-page.html", 1902, 14859); });
+		                [] { should_lay_out_fixture("wikipedia-main-page.html", 1902, 13936); });
 		t.register_test("Layout: wikipedia web browser",
-		                [] { should_lay_out_fixture("wikipedia-web-browser.html", 2067, 15101); });
+		                [] { should_lay_out_fixture("wikipedia-web-browser.html", 1902, 14360); });
 		t.register_test("Layout: wikipedia comparison table",
-		                [] { should_lay_out_fixture("wikipedia-comparison-of-web-browsers.html", 2067, 35535); });
-		t.register_test("Layout: bbc news", [] { should_lay_out_fixture("bbc-news.html", 1904, 5369); });
+		                [] { should_lay_out_fixture("wikipedia-comparison-of-web-browsers.html", 1902, 33133); });
+		t.register_test("Layout: bbc news", [] { should_lay_out_fixture("bbc-news.html", 1902, 4655); });
+		// Saved with tools/save_page.py, Vector 2022's stylesheets inlined: the article as a reader sees it.
+		t.register_test("Layout: wikipedia potato, styled",
+		                [] { should_lay_out_fixture("wikipedia-potato.html", 1902, 21297); });
+		t.register_test("Layout: wikipedia alan turing, styled",
+		                [] { should_lay_out_fixture("wikipedia-alan-turing.html", 1902, 34949); });
 
 		// Selector bucketing reads id/class before parse_styles runs, so these
 		// rules were silently dropped on the first cascade.
@@ -1112,6 +1221,53 @@ namespace webvis
 			should::equal(600, box.width, "grid item width");
 		});
 
+		// Vector 2022 lays Wikipedia out with grid areas: the contents beside the article, the footer under both.
+		// Grid used to lay out as a block, stacking the contents above the article.
+		t.register_test("Layout: grid places items in named areas", []
+		{
+			const std::string html =
+				"<html><body style='margin:0'><div style='display:grid;width:1000px;column-gap:20px;"
+				"grid-template:min-content 1fr min-content / 200px minmax(0,1fr);"
+				"grid-template-areas:\"notice notice\" \"start content\" \"footer footer\"'>"
+				"<div id='n' style='grid-area:notice;height:10px'></div>"
+				"<div id='c' style='grid-area:content;height:50px'></div>"
+				"<div id='s' style='grid-area:start'><div style='height:30px'></div></div>"
+				"<div id='f' style='grid-area:footer;height:20px'></div></div></body></html>";
+			const auto notice = should_box_of(html, "n");
+			const auto start = should_box_of(html, "s");
+			const auto content = should_box_of(html, "c");
+			const auto footer = should_box_of(html, "f");
+			should::equal(1000, notice.width, "a two-column area");
+			should::equal(200, start.width, "fixed column");
+			should::equal(10, start.y, "second row");
+			should::equal(50, start.height, "stretched to its row");
+			should::equal(220, content.x, "after the gap");
+			should::equal(780, content.width, "the fr column takes the rest");
+			should::equal(60, footer.y, "below the tallest of the row");
+			should::equal(1000, footer.width, "the footer spans both columns");
+		});
+
+		t.register_test("Layout: grid auto-places, shares fr and sizes min-content tracks", []
+		{
+			const std::string html =
+				"<html><body style='margin:0;font-family:monospace'><div style='display:grid;width:600px;"
+				"grid-template-columns:1fr 2fr'><div id='a'>a</div><div id='b'>b</div><div id='c'>c</div></div>"
+				"<div style='display:grid;width:600px;grid-template-columns:minmax(0,1fr) min-content'>"
+				"<div id='d'>d</div><div id='e'>wide words</div></div></body></html>";
+			const auto a = should_box_of(html, "a");
+			const auto b = should_box_of(html, "b");
+			const auto c = should_box_of(html, "c");
+			should::equal(200, a.width, "one fr of three");
+			should::equal(400, b.width, "two fr of three");
+			should::EqualTrue(c.x == 0 && c.y > a.y, "the third wraps to a new row");
+			const auto e = should_box_of(html, "e");
+			const auto word = should_box_of("<html><body style='margin:0;font-family:monospace'>"
+			                                "<span id='w' style='display:inline-block'>words</span></body></html>",
+			                                "w");
+			should::equal(word.width, e.width, "a min-content column is its longest word");
+			should::equal(600 - word.width, should_box_of(html, "d").width, "the fr column takes the rest");
+		});
+
 		t.register_test("Layout: flex auto basis uses intrinsic width", []
 		{
 			const auto box = should_box_of(
@@ -1140,6 +1296,130 @@ namespace webvis
 			                  "<body><div id='h'>\n  <div>one</div>\n  <div id='t'>two</div>\n</div></body></html>",
 			                  "t");
 			should::equal(compact.x, formatted.x, "formatted flex item x");
+		});
+		// Table parts outside a table get the boxes they lack (CSS 2.1 17.2.1): Wikipedia's portal boxes are rows of
+		// cells in a list, which were stacked as blocks.
+		t.register_test("Layout: table cells outside a table get a row and a table", []
+		{
+			const std::string html =
+				"<html><body><div style='width:600px'><div id='a' style='display:table-cell;width:100px;height:10px'>"
+				"</div>\n<div id='b' style='display:table-cell;width:50px;height:10px'></div></div></body></html>";
+			const auto a = should_box_of(html, "a");
+			const auto b = should_box_of(html, "b");
+			should::equal(100, a.width, "the first cell");
+			should::equal(a.y, b.y, "one row");
+			should::equal(a.x + 100, b.x, "the second cell beside the first");
+		});
+
+		// A table's caption was never laid out: Wikipedia's infobox and data table titles were missing. It goes in
+		// a wrapper box with the table, outside the table's border and as wide as it, above or below as
+		// caption-side says.
+		t.register_test("Layout: a caption sits outside its table, as wide as it", []
+		{
+			const auto html = [](const char* side)
+			{
+				return std::string("<html><body><table id='t' style='border:5px solid;border-spacing:0;margin-left:"
+				                   "30px'><caption id='c' style='caption-side:") +
+				       side +
+				       "'>Title</caption><tr><td id='d' style='width:200px;padding:0'>x</td></tr></table>"
+				       "</body></html>";
+			};
+			const auto table = should_box_of(html("top"), "t");
+			const auto caption = should_box_of(html("top"), "c");
+			const auto cell = should_box_of(html("top"), "d");
+			should::equal(210, caption.width, "as wide as the table's border box");
+			should::equal(table.x + 30, caption.x, "inside the table's margin");
+			should::equal(caption.y + caption.height + 5, cell.y, "above the table's border");
+			const auto below = should_box_of(html("bottom"), "c");
+			should::equal(should_box_of(html("bottom"), "d").y + 5 + should_box_of(html("bottom"), "d").height, below.y,
+			              "below it, with caption-side: bottom");
+		});
+
+		// A restyle relays out only what it changed: the restyled box and those around it. The formatting
+		// contexts beside it are put back as their last layout left them, and a change only paint sees lays
+		// nothing out at all.
+		t.register_test("Layout: a restyle lays out only the boxes it changed", []
+		{
+			const auto hover = [](const char* change)
+			{
+				std::string cards;
+				for (int i = 0; i < 30; ++i) cards += "<div class='card'>Some words in a card that wrap</div>";
+				silent_view view;
+				const auto doc = document::create_from_bytes(
+					view, "https://example.invalid/",
+					std::string("<html><head><style>.card{display:inline-block;width:120px}#t:hover{") + change +
+						"}</style></head><body><div id='t'>Hover here</div>" + cards + "</body></html>",
+					"text/html");
+				doc->client_pos(position(0, 0, 800, 600));
+				doc->render(800);
+				const auto at = element_with_id(doc->root(), "t")->box()->get_placement();
+				position::vector redraw;
+				should::EqualTrue(doc->on_mouse_over(at.x + 2, at.y + 2, at.x + 2, at.y + 2, redraw), "restyled");
+				doc->render(800);
+				return std::make_pair(doc->m_layout_counts, element_with_id(doc->root(), "t")->box()->padding_left());
+			};
+			const auto [counts, padding] = hover("padding-left:30px");
+			should::equal(30, padding, "the new padding laid out");
+			should::EqualTrue(counts.laid_out <= 3, "the target, the body and the root");
+			should::equal(30, counts.reused, "every card put back");
+			should::equal(0, hover("color:#f00").first.laid_out, "a colour lays nothing out");
+		});
+
+		// A heading's top margin collapses through the section it starts, and then with the paragraph's above. The
+		// section's margin, which only its layout finds, was read before it was laid out: the first layout left a
+		// gap of both margins, and the next one, reading what the first had left, another.
+		t.register_test("Layout: a margin collapsed through a box collapses with the one above, every time", []
+		{
+			silent_view view;
+			const auto doc = document::create_from_bytes(
+				view, "https://example.invalid/",
+				"<html><body><div style='width:400px'><p id='a' style='margin:0 0 20px;height:10px'></p><section>"
+				"<h2 id='h' style='margin:12px 0 0;height:10px'></h2></section></div></body></html>",
+				"text/html");
+			const auto top_of = [&](const char* id)
+			{
+				const auto* box = element_with_id(doc->root(), id)->box();
+				return box->get_placement().y;
+			};
+			doc->client_pos(position(0, 0, 400, 300));
+			doc->render(400);
+			should::equal(top_of("a") + 10 + 20, top_of("h"), "the larger margin between them");
+			doc->client_pos(position(0, 0, 500, 300));
+			doc->render(500);
+			doc->client_pos(position(0, 0, 400, 300));
+			doc->render(400);
+			should::equal(top_of("a") + 10 + 20, top_of("h"), "and the same when laid out again");
+		});
+
+		// A caption establishes a block formatting context (CSS 2.1 9.4.1). Its floats escaped into the table's
+		// wrapper, from the layout that measured it as well as the one that placed it, and pushed its first line a
+		// line down: Wikipedia's thumbnail captions, whose magnifier icon floats.
+		t.register_test("Layout: a caption keeps its floats to itself", []
+		{
+			const std::string html =
+				"<html><body><div style='width:600px'><table style='float:right;border-spacing:0'><caption id='c' "
+				"style='caption-side:bottom;padding:0'><span id='f' style='float:right;width:15px;height:11px'>"
+				"</span><span id='w' style='display:inline-block;width:40px;height:10px'></span></caption><tr><td "
+				"style='width:150px;height:100px;padding:0'>x</td></tr></table></div></body></html>";
+			const auto caption = should_box_of(html, "c");
+			should::equal(caption.y, should_box_of(html, "f").y, "the float at the caption's top");
+			should::EqualTrue(should_box_of(html, "w").y < caption.y + 11, "its first line beside the float");
+		});
+
+		// An element styled display: contents generates no box: its children's take its place, so they are the
+		// flex container's items. It was laid out as a block, one item holding both.
+		t.register_test("Layout: display: contents puts its children in its place", []
+		{
+			const std::string html =
+				"<html><body><div style='display:flex'><div id='c' style='display:contents;width:500px'>"
+				"<span id='a' style='width:50px;height:10px'></span><span id='b' style='width:30px;height:10px'>"
+				"</span></div></div></body></html>";
+			const auto a = should_box_of(html, "a");
+			const auto b = should_box_of(html, "b");
+			should::equal(50, a.width, "a flex item, so blockified");
+			should::equal(a.y, b.y, "beside the other");
+			should::equal(a.x + 50, b.x, "next in the row");
+			should::equal(0, should_box_of(html, "c").width, "no box of its own");
 		});
 		t.register_test("Layout: flex shrink preserves automatic content minimum", []
 		{
@@ -1222,6 +1502,92 @@ namespace webvis
 			should::equal(60, box.height, "image height");
 		});
 
+		// Wikipedia's thumbnails: a figure floated right as a table, its picture sized by attributes and styled
+		// height: auto, its caption below. The single-quoted attribute selector matched nothing, the picture
+		// collapsed to no height without its bitmap, and the caption's longest line set the figure's width.
+		t.register_test("Layout: a floated thumbnail is as wide as its picture", []
+		{
+			const std::string html =
+				"<html><head><style>figure{margin:0}"
+				"figure[typeof~='mw:File/Thumb']{display:table;line-height:0;margin:0 0 0 20px;float:right}"
+				"figure[typeof~='mw:File/Thumb'] > figcaption{display:table-caption;line-height:1.4em}"
+				"img{height:auto;max-width:100%}</style></head><body><div style='width:800px'>"
+				"<figure id='f' typeof='mw:File/Thumb'><a href='x'><img id='i' src='never.jpg' width='250' "
+				"height='368'></a><figcaption>A caption long enough to be wider than its picture if it were laid "
+				"out on one line</figcaption></figure><p id='p'>Text beside the thumbnail.</p></div></body></html>";
+			const auto figure = should_box_of(html, "f");
+			const auto picture = should_box_of(html, "i");
+			should::equal(250, picture.width, "picture width");
+			should::equal(368, picture.height, "picture height from its attributes");
+			should::equal(270, figure.width, "figure as wide as the picture and its margin");
+			should::equal(800 + 8 - 270, figure.x, "floated right");
+			should::EqualTrue(should_box_of(html, "p").y < picture.y + picture.height, "text flows beside it");
+		});
+
+		// Wikipedia's video thumbnails held nothing: a <video> is not played, but it shows its poster.
+		t.register_test("Layout: a video is the size of its poster frame", []
+		{
+			const auto box = should_box_of("<html><body><video id='v' poster='never.jpg' width='250' height='159'>"
+			                               "<source src='never.webm' type='video/webm'></video></body></html>",
+			                               "v");
+			should::equal(250, box.width, "poster width");
+			should::equal(159, box.height, "poster height");
+		});
+
+		// `border: none` on a rule kept the user agent's one-pixel widths for its box: the BBC's footer rule stood
+		// two pixels wider than the page.
+		t.register_test("Layout: a border styled none has no width", []
+		{
+			const std::string html =
+				"<html><body><div style='width:300px'><hr id='h' style='border:none'>"
+				"<div id='d' style='border-width:5px;border-style:hidden'></div></div></body></html>";
+			should::equal(300, should_box_of(html, "h").width, "rule as wide as its container");
+			should::equal(300, should_box_of(html, "d").width, "hidden is no wider");
+		});
+
+		// display: flow-root was unknown, so it fell back to inline: Wikipedia's section headings lost their
+		// full-width rule and ran into the text after them.
+		t.register_test("Layout: flow-root is a block that keeps clear of floats", []
+		{
+			const std::string html = "<html><body><div style='width:600px'>"
+									 "<div style='float:right;width:200px;height:100px'></div>"
+									 "<div id='h' style='display:flow-root;border-bottom:1px solid'>Heading</div>"
+									 "<p id='p' style='margin:0'>After</p></div></body></html>";
+			const auto heading = should_box_of(html, "h");
+			should::equal(400, heading.width, "as wide as the room beside the float");
+			should::EqualTrue(should_box_of(html, "p").y >= heading.y + heading.height, "the next block below it");
+		});
+
+		// A navbox row: a 1% label and a 100% list. The label keeps its minimum and the list takes the rest; the
+		// table used to grow past its container by the label's width, and every navbox past the page's edge.
+		t.register_test("Layout: over-wide percentage columns fit their table", []
+		{
+			std::string items;
+			for (int i = 0; i < 40; ++i) items += "<li>Browser" + std::to_string(i) + "</li>";
+			const auto html = "<html><body><div style='width:1000px'><table id='t' style='border-spacing:0'><tr>"
+			                  "<th id='g' style='width:1%'>Web browsers</th><td id='l' style='width:100%;padding:0'>"
+			                  "<ul>" +
+			                  items + "</ul></td></tr></table></div></body></html>";
+			const auto table = should_box_of(html, "t");
+			should::EqualTrue(table.width <= 1000, "the table fits its container");
+			should::EqualTrue(should_box_of(html, "g").width > 10, "the label keeps its minimum");
+		});
+
+		t.register_test("Style: attribute selectors", []
+		{
+			const std::string html = "<html><head><style>div{width:10px;height:10px}"
+									 "[data-a='x y']{width:20px}[data-b~=two]{width:30px}[lang|=en]{width:40px}"
+									 "[data-c=\"q\" i]{width:50px}</style></head><body>"
+									 "<div id='a' data-a='x y'></div><div id='b' data-b='one two three'></div>"
+									 "<div id='c' lang='en-GB'></div><div id='d' data-c='Q'></div>"
+									 "<div id='e' data-b='twofold'></div></body></html>";
+			should::equal(20, should_box_of(html, "a").width, "single-quoted value");
+			should::equal(30, should_box_of(html, "b").width, "a word of the value");
+			should::equal(40, should_box_of(html, "c").width, "a dash-separated prefix");
+			should::equal(50, should_box_of(html, "d").width, "case-insensitive flag");
+			should::equal(10, should_box_of(html, "e").width, "a word is not a substring");
+		});
+
 		// A shorthand value splits on top-level separators only. Splitting inside
 		// the parentheses turned "calc(20px + 10px) 0" into four bogus values, one
 		// of which parsed as an auto margin.
@@ -1282,6 +1648,255 @@ namespace webvis
 			should::equal(20, should_box_of(html, "t", 1000).height, "unmatched min-width suppresses the rule");
 		});
 
+		// Media queries were evaluated before the viewport was known, at width zero, so every min-width rule was
+		// dropped and every max-width rule applied: Wikipedia laid out as its phone layout on a desktop.
+		t.register_test("Style: media queries evaluate against the layout viewport", []
+		{
+			const std::string html = "<html><head><style>div{width:10px;height:10px}"
+									 "@media screen and (min-width:640px){#wide{width:50px}}"
+									 "@media screen and (max-width:calc(1120px - 1px)){#narrow{width:50px}}"
+									 "</style></head><body><div id='wide'></div><div id='narrow'></div></body></html>";
+			should::equal(50, should_box_of(html, "wide", 1280).width, "min-width matches a wide viewport");
+			should::equal(10, should_box_of(html, "narrow", 1280).width, "calc() max-width does not");
+			should::equal(10, should_box_of(html, "wide", 600).width, "min-width fails a narrow viewport");
+			should::equal(50, should_box_of(html, "narrow", 600).width, "calc() max-width matches it");
+		});
+
+		t.register_test("Style: media query syntax", []
+		{
+			const auto matches = [](const char* query, const int width)
+			{
+				const auto html = std::string("<html><head><style>#t{width:10px;height:10px}@media ") + query +
+				                  "{#t{width:50px}}</style></head><body><div id='t'></div></body></html>";
+				return should_box_of(html, "t", width).width == 50;
+			};
+			should::EqualTrue(matches("(width >= 640px)", 800), "range");
+			should::EqualTrue(!matches("(width < 640px)", 800), "range that fails");
+			should::EqualTrue(matches("(400px <= width <= 900px)", 800), "double range");
+			should::EqualTrue(matches("(min-width:640px)and (hover:hover)and (pointer:fine)", 800), "glued and");
+			should::EqualTrue(matches("not all and (min-width: 2000px)", 800), "negated query");
+			should::EqualTrue(matches("(min-width: 2000px), (max-width: 900px)", 800), "either of a list");
+			should::EqualTrue(matches("((min-width: 2000px) or (orientation: portrait))", 800), "or");
+			should::EqualTrue(!matches("(prefers-color-scheme: dark)", 800), "a light page");
+			should::EqualTrue(!matches("print", 800), "print");
+			should::EqualTrue(!matches("screen and (no-such-feature: 1)", 800), "an unknown feature");
+			should::EqualTrue(!matches("(min-width: 40em)", 600), "em is 16px");
+			should::EqualTrue(matches("(min-width: 30em)", 600), "em is 16px, matching");
+		});
+
+		// A rule inside @media inside @media applies only where both match.
+		t.register_test("Style: nested media rules need both conditions", []
+		{
+			const std::string html = "<html><head><style>#t{width:10px;height:10px}"
+									 "@media (min-width:500px){@media (max-width:700px){#t{width:50px}}}"
+									 "</style></head><body><div id='t'></div></body></html>";
+			should::equal(50, should_box_of(html, "t", 600).width, "inside both");
+			should::equal(10, should_box_of(html, "t", 800).width, "outside the inner");
+			should::equal(10, should_box_of(html, "t", 400).width, "outside the outer");
+		});
+
+		// @supports used to apply unconditionally, so Wikipedia's icons were drawn as masks the engine cannot draw:
+		// solid squares of their background colour.
+		t.register_test("Style: @supports applies what the engine reads", []
+		{
+			const std::string html =
+				"<html><head><style>div{width:10px;height:10px}"
+				"@supports (mask-image:none){#mask{width:50px}}"
+				"@supports not ((-webkit-mask-image:none) or (mask-image:none)){#fallback{width:50px}}"
+				"@supports (display:flex) and (float:left){#known{width:50px}}"
+				"@supports not selector(:focus-visible){#selector{width:50px}}"
+				"</style></head><body><div id='mask'></div><div id='fallback'></div>"
+				"<div id='known'></div><div id='selector'></div></body></html>";
+			should::equal(10, should_box_of(html, "mask").width, "masks are not drawn");
+			should::equal(50, should_box_of(html, "fallback").width, "their fallback applies");
+			should::equal(50, should_box_of(html, "known").width, "known declarations");
+			should::equal(50, should_box_of(html, "selector").width, "an untested selector is unsupported");
+		});
+
+		// Points and inches followed the screen's density rather than CSS's 96 to the inch, and viewport units the
+		// screen rather than the viewport.
+		t.register_test("Style: absolute and viewport units", []
+		{
+			const std::string html = "<html><body><div id='pt' style='width:12pt;height:1in'></div>"
+									 "<div id='vw' style='width:10vw;height:10vh'></div></body></html>";
+			const auto pt = should_box_of(html, "pt", 1000);
+			should::equal(16, pt.width, "12pt");
+			should::equal(96, pt.height, "1in");
+			const auto vw = should_box_of(html, "vw", 1000);
+			should::equal(100, vw.width, "10vw of a 1000px viewport");
+			should::equal(90, vw.height, "10vh of an 896px viewport");
+		});
+
+		// calc() dropped a parenthesised sub-expression and resolved em at 16px whatever the font.
+		t.register_test("Style: calc() nests and resolves em against the element's font", []
+		{
+			const std::string html =
+				"<html><body><div style='width:1000px'><div id='half' style='width:calc((100% - 20px) / 2)'></div>"
+				"<div id='em' style='font-size:20px;width:calc(2em + 10px)'></div>"
+				"<div id='size' style='font-size:calc(0.5em + 4px)'><span id='text' style='display:inline-block'>"
+				"MMMM</span></div></div></body></html>";
+			should::equal(490, should_box_of(html, "half").width, "parentheses");
+			should::equal(50, should_box_of(html, "em").width, "em of a 20px font");
+			const auto small = should_box_of(html, "text");
+			const auto reference = should_box_of("<html><body><div style='font-size:12px'><span id='text' "
+			                                     "style='display:inline-block'>MMMM</span></div></body></html>",
+			                                     "text");
+			should::equal(reference.width, small.width, "font-size calc() of the parent's 16px");
+		});
+
+		// A stylesheet that arrives late cascades in the place its <link> has in the document, not in the order
+		// the network happened to deliver it.
+		t.register_test("Style: stylesheets cascade in document order", []
+		{
+			silent_view view;
+			const auto doc = document::create_from_bytes(view, "https://example.invalid/",
+			                                             "<html><body><div id='t' class='a'></div></body></html>",
+			                                             "text/html");
+			doc->add_stylesheet(".a{width:20px;height:5px}", "", "", 3);
+			doc->add_stylesheet(".a{width:10px;height:5px}", "", "", 2);
+			doc->client_pos(position(0, 0, 1000, 896));
+			doc->render(1000);
+			should::equal(20, box_width(element_with_id(doc->root(), "t")), "the later sheet wins");
+		});
+
+		// A heading laid out as a block, then made inline by a stylesheet that arrived later, kept its block's box:
+		// Wikipedia's headings stretched every live page past the window by the width of the first layout.
+		t.register_test("Layout: an element restyled inline keeps no box from before", []
+		{
+			silent_view view;
+			const auto doc = document::create_from_bytes(
+				view, "https://example.invalid/",
+				"<html><head><style>@media (min-width:900px){h2{display:inline}}</style></head><body>"
+				"<div id='d'><h2 id='h'>Heading</h2></div></body></html>",
+				"text/html");
+			doc->client_pos(position(0, 0, 800, 896));
+			doc->render(800);
+			should::EqualTrue(box_width(element_with_id(doc->root(), "h")) > 500, "a block first");
+			doc->client_pos(position(0, 0, 950, 896));
+			doc->render(950);
+			should::equal(0, box_width(element_with_id(doc->root(), "h")), "no box of its own when inline");
+			should::equal(950, doc->width(), "the page no wider than its viewport");
+		});
+
+		// A selector with a pseudo-class that named ::before styled the element itself, so every navbox cell floated
+		// out of its table: MediaWiki floats `.mw-collapsible:not(.mw-made-collapsible) th:before` right.
+		t.register_test("Style: a selector naming ::before styles that box, not its element", []
+		{
+			const std::string html =
+				"<html><head><style>.c:not(.made) th:before{float:right}</style></head><body>"
+				"<table class='c' style='width:300px'><tr><th id='t'>Group</th><td id='u'>List</td></tr></table>"
+				"</body></html>";
+			should::EqualTrue(should_box_of(html, "t").width > 0, "the cell keeps its column");
+			should::EqualTrue(should_box_of(html, "u").x > should_box_of(html, "t").x, "the next cell beside it");
+		});
+
+		// A double-quoted string lost its quotes and so its text, an escape became one byte, and a ::before with no
+		// content was still generated, as a box no browser draws.
+		t.register_test("Style: generated content", []
+		{
+			const std::string html = "<html><head><style>#a::before{content:\"[\\201C\" attr(title) '\\a0'}"
+									 "#b::before{float:left;width:10px;height:10px}</style></head>"
+									 "<body><p id='a' title='x'>y</p><p id='b'>z</p></body></html>";
+			should_check_element(html, "a", [](element& el)
+			{
+				should::equal(std::string("::before"), el.get_child(0)->get_tag_name(), "generated");
+				should::equal(std::string("[\xE2\x80\x9C"
+				                          "x\xC2\xA0"),
+				              el.get_child(0)->get_text(), "its text");
+			});
+			should_check_element(html, "b", [](element& el)
+			{ should::EqualTrue(el.get_child(0)->get_tag_name() != "::before", "nothing without content"); });
+		});
+
+		// Wikipedia's external links pad their right for an icon; every word of `<a><i>a title</i></a>` was given
+		// that padding, spreading the citations' titles across the line.
+		t.register_test("Layout: an inline box's padding follows its last word only", []
+		{
+			const std::string html =
+				"<html><body><p><a href='#' style='padding-right:40px'><i>"
+				"<span id='a' style='display:inline-block'>one</span> <span id='b' style='display:inline-block'>two</span>"
+				"</i></a></p></body></html>";
+			const auto a = should_box_of(html, "a");
+			should::EqualTrue(should_box_of(html, "b").x - a.right() < 20, "one space between the words");
+		});
+
+		// A line broke between any two words, so `<a>tubers</a>.` could leave its full stop, and `[3]` its closing
+		// bracket, alone at the start of the next line; a nowrap span broke at its spaces too. A table as narrow
+		// as it can be shows each cell's narrowest width: its longest run that no break may split.
+		t.register_test("Layout: a line breaks only where a space or an ideograph allows", []
+		{
+			const auto narrowest = [](const std::string& cell)
+			{
+				return should_box_of("<html><body><table style='width:1px'><tr><td id='c'>" + cell +
+				                         "</td></tr></table></body></html>",
+				                     "c")
+				    .width;
+			};
+			should::EqualTrue(narrowest("<span>bbbb</span>.") > narrowest("<span>bbbb</span> ."),
+			                  "the stop keeps its word");
+			should::EqualTrue(narrowest("<span style='white-space:nowrap'>4 June</span>") > narrowest("4 June"),
+			                  "a nowrap span is one run");
+			should::equal(narrowest("\xE6\x97\xA5"), narrowest("\xE6\x97\xA5\xE6\x97\xA5\xE6\x97\xA5"),
+			              "ideographs still break");
+		});
+
+		// Each element's computed style is resolved once, from the declarations that won; a sibling styled by the
+		// same ones under the same parent shares it rather than resolving every property again.
+		t.register_test("Style: siblings styled alike share a computed style", []
+		{
+			silent_view view;
+			const auto doc = document::create_from_bytes(
+				view, "https://example.invalid/",
+				"<html><head><style>li{color:#f00;margin:2px}.x{color:#00f}</style></head><body><ul>"
+				"<li id='a'>1</li><li id='b'>2</li><li id='c' class='x'>3</li><li id='d' style='margin:1px'>4</li>"
+				"</ul></body></html>",
+				"text/html");
+			doc->client_pos(position(0, 0, 800, 896));
+			doc->render(800);
+			const auto* a = element_with_id(doc->root(), "a");
+			const auto* b = element_with_id(doc->root(), "b");
+			const auto* c = element_with_id(doc->root(), "c");
+			const auto* d = element_with_id(doc->root(), "d");
+			should::EqualTrue(&a->computed() == &b->computed(), "the same rules, one style");
+			should::EqualTrue(&b->computed() != &c->computed(), "another rule, another style");
+			should::EqualTrue(&c->computed() != &d->computed(), "a style attribute is the element's own");
+			should::equal(255, static_cast<int>(c->computed().inherited.color.blue), "the class's colour");
+			should::equal(1, d->computed().margins.left.calc_percent(0), "the attribute's margin");
+		});
+
+		// The cascade added to what the last one left: a declaration whose media query stopped matching stayed.
+		t.register_test("Style: a restyle forgets rules that stopped applying", []
+		{
+			silent_view view;
+			const auto doc = document::create_from_bytes(
+				view, "https://example.invalid/",
+				"<html><head><style>#t{width:10px;height:10px}@media (min-width:900px){#t{width:50px}}</style>"
+				"</head><body><div id='t'></div></body></html>",
+				"text/html");
+			const auto width_at = [&](const int viewport)
+			{
+				doc->client_pos(position(0, 0, viewport, 896));
+				doc->render(viewport);
+				return box_width(element_with_id(doc->root(), "t"));
+			};
+			should::equal(50, width_at(1000), "wide");
+			should::equal(10, width_at(800), "narrow again");
+		});
+
+		// :is() and :where() were not read, so every rule using them was dropped: Wikipedia's red links, styled
+		// a:where(.new), were blue.
+		t.register_test("Style: :is() and :where() match any compound selector they list", []
+		{
+			const std::string html =
+				"<html><head><style>.a{width:10px}div:where(.a){width:50px}:is(.x,.a){height:7px}"
+				"p:where(.b, .c){width:20px;height:3px;margin:0}</style></head><body><div id='t' class='a'></div>"
+				"<p id='p' class='c'></p></body></html>";
+			const auto box = should_box_of(html, "t");
+			should::equal(7, box.height, ":is() matched by its second argument");
+			should::equal(10, box.width, ":where() adds nothing to the specificity");
+			should::equal(20, should_box_of(html, "p").width, ":where() matched");
+		});
+
 		// A combinator is only a combinator between two compounds; whitespace
 		// around it must not change which compound is the subject.
 		t.register_test("Style: spaced combinators bind the same as tight ones", []
@@ -1314,12 +1929,11 @@ namespace webvis
 			                     "<body><a id='t' href='page.html'>link</a></body></html>",
 			                     "t", [](element& el)
 			{
-				const auto color = el.get_color(prop_id::color, true);
-				should::equal(0x12, color.red, "author link red");
-				should::equal(0x34, color.green, "author link green");
-				should::equal(0x56, color.blue, "author link blue");
-				should::equal("none", std::string(el.get_style_property(prop_id::text_decoration, true)),
-				              "author link decoration");
+				const auto& style = el.computed().inherited;
+				should::equal(0x12, style.color.red, "author link red");
+				should::equal(0x34, style.color.green, "author link green");
+				should::equal(0x56, style.color.blue, "author link blue");
+				should::equal("none", style.text_decoration, "author link decoration");
 			});
 		});
 
@@ -1350,7 +1964,7 @@ namespace webvis
 				                         "'>x</td></tr></table></body></html>",
 				                     "t", [&](element& el)
 				{
-					const auto* bg = el.get_background(true);
+					const auto* bg = el.box()->get_background(true);
 					should::EqualTrue(bg != nullptr, "cell has a background");
 					should::equal(red, bg->m_color.red, "background red");
 					should::equal(green, bg->m_color.green, "background green");
@@ -1360,6 +1974,110 @@ namespace webvis
 			expect_background("", "#ff6600", 0xff, 0x66, 0x00);
 			expect_background("", "f6f6ef", 0xf6, 0xf6, 0xef);
 			expect_background("#t{background-color:#000080}", "#ff6600", 0x00, 0x00, 0x80);
+		});
+
+		// A masked background shows only through its mask, which is not drawn. Wikipedia's icons are their text
+		// colour cut to a mask's shape; without the mask they were solid black squares.
+		t.register_test("Paint: a masked icon paints no background", []
+		{
+			should_check_element("<html><head><style>.icon{display:inline-block;width:20px;height:20px;"
+			                     "background-color:#202122;mask-image:url(menu.svg)}</style></head>"
+			                     "<body><span id='t' class='icon'></span></body></html>",
+			                     "t", [](element& el)
+			{
+				const auto* bg = el.box()->get_background(true);
+				should::EqualTrue(!bg || bg->m_color.alpha == 0, "no background colour");
+			});
+		});
+
+		// Once data: URLs loaded, the frame standing in for an SVG covered Wikipedia's search box: its icon is an SVG
+		// background. A stand-in sizes an <img>; as a background it would only hide what it decorates.
+		t.register_test("Paint: a stand-in for a picture paints no background", []
+		{
+			struct test_image final : image
+			{
+				bool is_stand_in = false;
+				explicit test_image(const bool stand_in) : is_stand_in(stand_in) {}
+				webvis::size dimensions() const override { return {20, 20}; }
+				bool stand_in() const override { return is_stand_in; }
+			};
+
+			// The current host, but for images: a stand-in for an SVG and a picture for anything else, handed over
+			// when the test delivers them, as the UI thread would.
+			struct image_host final : host
+			{
+				host& inner;
+				std::vector<std::function<void()>> arrivals;
+
+				explicit image_host(host& h) : inner(h) {}
+				font_handle create_font(const font_desc& desc, font_metrics* metrics) override
+				{
+					return inner.create_font(desc, metrics);
+				}
+				void destroy_font(const font_handle font) override { inner.destroy_font(font); }
+				int text_width(const font_handle font, const std::string_view text) override
+				{
+					return inner.text_width(font, text);
+				}
+				void load_resource(resource_kind, const std::string& url,
+				                   std::function<void(resource_result)> done) override
+				{
+					arrivals.emplace_back([url, done = std::move(done)]
+					{
+						resource_result result;
+						result.ok = true;
+						result.image = std::make_shared<test_image>(url.ends_with(".svg"));
+						done(result);
+					});
+				}
+				webvis::size screen_size() override { return inner.screen_size(); }
+				int screen_dpi() override { return inner.screen_dpi(); }
+				std::string resolve_url(const std::string_view base, const std::string_view rel) override
+				{
+					return inner.resolve_url(base, rel);
+				}
+				bool transcode_to_utf8(const std::string_view bytes, const std::string_view charset,
+				                       std::string& out) override
+				{
+					return inner.transcode_to_utf8(bytes, charset, out);
+				}
+			};
+
+			struct restore_host
+			{
+				host* previous = current_host();
+				~restore_host() { set_host(previous); }
+			} restore;
+			// A document outlives its test - the UI queue, never pumped here, holds it - and so must the host it was
+			// made with.
+			auto& images = *new image_host(*restore.previous);
+			set_host(&images);
+
+			silent_view view;
+			const auto doc = document::create_from_bytes(
+				view, "https://example.invalid/",
+				"<html><body style='margin:0'><div style='height:20px;background-image:url(icon.svg)'></div>"
+				"<div style='height:20px;background-image:url(icon.png)'></div><img src='frame.svg'></body></html>",
+				"text/html");
+			const position client(0, 0, 400, 300);
+			doc->client_pos(client);
+			doc->render(400);
+			auto arrivals = std::move(images.arrivals);
+			for (const auto& arrive : arrivals) arrive();
+			doc->render(400);
+
+			recording_device device;
+			renderer painter(device, client);
+			doc->draw(painter, 0, 0, &client);
+			const auto drawn_between = [&](const int top, const int bottom)
+			{
+				return static_cast<int>(std::ranges::count_if(device.images, [&](const position& p)
+				{ return p.y >= top && p.y < bottom; }));
+			};
+			should::equal(3, static_cast<int>(arrivals.size()), "every image asked for");
+			should::equal(0, drawn_between(0, 20), "a stand-in is no background");
+			should::EqualTrue(drawn_between(20, 40) > 0, "a picture is");
+			should::equal(1, drawn_between(40, 300), "and an <img> shows its stand-in");
 		});
 
 		// In-page links land on the element a fragment names.
@@ -1385,40 +2103,58 @@ namespace webvis
 		// that box again, shrinking the disc of an 18px item to a 2px dot.
 		t.register_test("Paint: list bullet keeps the size layout gave it", []
 		{
-			struct recording_device final : device_context
+			const auto device = should_paint("<html><body><ul style='font-size:18px'><li>item</li></ul></body></html>");
+			should::equal(1, static_cast<int>(device.discs.size()), "one bullet");
+			should::equal(6, device.discs.front().width, "bullet width");
+			should::equal(6, device.discs.front().height, "bullet height");
+		});
+
+		// An ordered list drew no numbers at all: Wikipedia's references were a column of unnumbered notes.
+		t.register_test("Paint: an ordered list numbers its items", []
+		{
+			const auto device = should_paint(
+				"<html><body><ol start='3'><li>a</li><li value='10'>b</li><li>c</li></ol>"
+				"<ol style='list-style-type:upper-roman'><li>d</li><li>e</li></ol>"
+				"<ol style='list-style-type:lower-alpha' reversed><li>f</li><li>g</li></ol></body></html>");
+			const auto drew = [&](const std::string& marker)
 			{
-				std::vector<position> discs;
-
-				void fill_rect(const position&, const web_color&) override {}
-
-				void draw_text(int, int, std::string_view, font_handle, const web_color&) override {}
-
-				void draw_image(const image_ptr&, const position&) override {}
-
-				void draw_ellipse(const position&, const web_color&, int) override {}
-
-				void fill_ellipse(const position& pos, const web_color&) override { discs.push_back(pos); }
-
-				void push_clip(const position&) override {}
-
-				void pop_clip() override {}
+				return std::ranges::find(device.texts, marker) != device.texts.end();
 			};
+			should::EqualTrue(drew("3. ") && drew("10. ") && drew("11. "), "start and value");
+			should::EqualTrue(drew("I. ") && drew("II. "), "upper-roman");
+			should::EqualTrue(drew("b. ") && drew("a. "), "reversed lower-alpha");
+		});
 
+		// Paint is recorded once a layout and replayed for each draw: scrolled, everything moves but a fixed box,
+		// and what is out of the area drawn is not drawn.
+		t.register_test("Paint: a display list replays at the page's scroll", []
+		{
 			silent_view view;
 			const auto doc = document::create_from_bytes(
 				view, "https://example.invalid/",
-				"<html><body><ul style='font-size:18px'><li>item</li></ul></body></html>", "text/html");
+				"<html><body style='margin:0'><p style='margin:0;position:fixed;top:0'>fixed</p>"
+				"<div style='height:100px'></div><p style='margin:0'>flowing</p><div style='height:900px'></div>"
+				"<p style='margin:0'>below</p></body></html>",
+				"text/html");
 			const position client(0, 0, 400, 300);
 			doc->client_pos(client);
 			doc->render(400);
 
-			recording_device device;
-			renderer r(device, client);
-			doc->draw(r, 0, 0, &client);
-
-			should::equal(1, static_cast<int>(device.discs.size()), "one bullet");
-			should::equal(6, device.discs.front().width, "bullet width");
-			should::equal(6, device.discs.front().height, "bullet height");
+			const auto paint = [&](const int scroll)
+			{
+				recording_device device;
+				renderer r(device, client);
+				doc->draw(r, 0, -scroll, &client);
+				return device;
+			};
+			const auto top = paint(0);
+			const auto scrolled = paint(40);
+			should::equal(100, top.text_at.at("flowing").y, "in place");
+			should::equal(60, scrolled.text_at.at("flowing").y, "moved up by the scroll");
+			should::equal(top.text_at.at("fixed").y, scrolled.text_at.at("fixed").y, "a fixed box stays put");
+			should::EqualTrue(!top.text_at.contains("below"), "nothing drawn below the area");
+			should::EqualTrue(paint(900).text_at.contains("below"), "until it is scrolled into it");
+			should::EqualTrue(doc->paint_list().size() > 0, "recorded once");
 		});
 	}
 
@@ -1436,8 +2172,9 @@ namespace webvis
 			{
 				newTag = std::make_unique<element>(m_doc, el_para);
 			}
-			else if (is_equal(tag_name, "img"))
+			else if (is_equal(tag_name, "img") || is_equal(tag_name, "video"))
 			{
+				// A video is not played: it shows its poster frame, as a picture.
 				newTag = std::make_unique<element>(m_doc, el_image);
 			}
 			else if (is_equal(tag_name, "table"))
@@ -1772,6 +2509,8 @@ namespace webvis
 
 	void document::clear()
 	{
+		m_display_list.clear();
+		m_layout_root.reset();
 		m_root.reset();
 		m_over_element = nullptr;
 
@@ -1830,9 +2569,12 @@ namespace webvis
 
 		parser par(*doc);
 		html_scanner sc(doc->m_source);
+		const auto started = std::chrono::steady_clock::now();
 		parse_stream(sc, par);
 
-		view.diagnostic("HTML parse completed");
+		view.diagnostic(std::format(
+			"HTML parse completed: {} us, stylesheets included",
+			std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - started).count()));
 
 		doc->load_master_stylesheet(std::string(master_stylesheet()));
 		doc->set_root(par.release_root());
@@ -1842,69 +2584,108 @@ namespace webvis
 
 	void document::set_root(std::unique_ptr<element> r)
 	{
+		m_display_list.clear();
+		m_layout_root.reset();
 		m_root = std::move(r);
-		apply_stylesheet();
+		m_styles_dirty = true;
+		m_layout_tree_dirty = true;
+		auto pThis = shared_from_this();
+		dispatch_to_ui([pThis]() { pThis->m_view.layout(); });
 	}
 
 	void document::update_styles(element* root_el)
 	{
+		const auto t0 = std::chrono::steady_clock::now();
 		if (root_el)
 		{
 			root_el->parse_attributes();
 		}
 		m_styles.sort_selectors();
 
-		if (!m_media_lists.empty())
-		{
-			media_features features;
-			get_media_features(features);
-			update_media_lists(features);
-		}
+		get_media_features(m_media);
+		update_media_lists(m_media);
 
 		if (root_el)
 		{
-			const auto t0 = std::chrono::steady_clock::now();
-			root_el->apply_stylesheet(m_styles);
 			const auto t1 = std::chrono::steady_clock::now();
-			root_el->parse_styles();
+			root_el->apply_stylesheet(m_styles);
 			const auto t2 = std::chrono::steady_clock::now();
-			m_view.diagnostic(std::format("MATCH {} us, PARSE_STYLES {} us",
-			                              std::chrono::duration_cast<std::chrono::microseconds>(t1 - t0).count(),
-			                              std::chrono::duration_cast<std::chrono::microseconds>(t2 - t1).count()));
+			m_style_counts = {};
+			m_style_cache.clear();
+			root_el->parse_styles();
+			const auto t3 = std::chrono::steady_clock::now();
+			build_layout_tree();
+			const auto t4 = std::chrono::steady_clock::now();
+			const auto us = [](const auto from, const auto to)
+			{
+				return std::chrono::duration_cast<std::chrono::microseconds>(to - from).count();
+			};
+			m_view.diagnostic(std::format(
+				"ATTRIBUTES {} us, MATCH {} us, PARSE_STYLES {} us ({} styles computed, {} shared), BOXES {} us",
+				us(t0, t1), us(t1, t2), us(t2, t3), m_style_counts.computed, m_style_counts.shared, us(t3, t4)));
 		}
 	}
 
-	void document::add_stylesheet(const std::string& text, const std::string& baseurl, const std::string& media)
+	void document::build_layout_tree()
 	{
-		auto media_list = media_query_list::create_from_string(media);
-		m_styles.parse_stylesheet(text, baseurl, *this, media_list);
+		m_layout_tree_dirty = false;
+		m_display_list.clear();
+		m_display_list_dirty = true;
+		m_layout_root.reset();
+		m_anonymous_styles.clear();
+		if (m_root) m_layout_root = layout_box::build(*m_root);
 	}
 
-	void document::apply_stylesheet()
+	void document::restyled(element& el)
 	{
+		m_display_list_dirty = true;
+		if (m_layout_tree_dirty || !m_layout_root) return;
+		switch (layout_box::apply_restyle(el))
+		{
+		case style_change::boxes: m_layout_tree_dirty = true; break;
+		case style_change::layout: m_layout_needed = true; break;
+		default: break;
+		}
+	}
+
+	element* document::element_at(const int x, const int y, const int client_x, const int client_y)
+	{
+		if (!m_layout_root) return nullptr;
+		const auto* box = m_layout_root->get_element_by_point(x, y, client_x, client_y);
+		return box ? box->event_target() : nullptr;
+	}
+
+	void document::update_styles_if_needed()
+	{
+		if (!m_root) return;
+
+		// A viewport that crosses a breakpoint changes which rules apply.
+		media_features features;
+		get_media_features(features);
+		if (features != m_media)
+		{
+			m_media = features;
+			if (update_media_lists(features)) m_styles_dirty = true;
+		}
+
+		if (!m_styles_dirty) return;
+		m_styles_dirty = false;
 		update_styles(m_root.get());
-		auto pThis = shared_from_this();
-		dispatch_to_ui([pThis]() { pThis->m_view.layout(); });
+	}
+
+	void document::add_stylesheet(const std::string& text, const std::string& baseurl, const std::string& media,
+	                              const int sheet)
+	{
+		auto media_list = media_query_list::create_from_string(media);
+		m_styles.parse_stylesheet(text, baseurl, *this, media_list, sheet);
 	}
 
 	// Stylesheets often land in a burst. Restyling per arrival costs a full cascade
-	// each time, so fold any that arrive before the queued pass runs into that pass.
+	// each time, so the next layout restyles once for all that arrived before it.
 	void document::request_restyle()
 	{
-		if (m_restyle_pending) return;
-		m_restyle_pending = true;
-
-		auto pThis = shared_from_this();
-		dispatch_to_ui([pThis]()
-		{
-			pThis->m_restyle_pending = false;
-
-			if (pThis->m_root)
-			{
-				pThis->update_styles(pThis->m_root.get());
-			}
-			pThis->m_view.layout();
-		});
+		m_styles_dirty = true;
+		m_view.layout();
 	}
 
 	font_handle document::add_font(const std::string& name_in, int size, const std::string& weight,
@@ -1983,10 +2764,22 @@ namespace webvis
 
 			font_item fi = {};
 
-			const auto fonts = split_string(name, ',');
+			// The whole family list goes to the host, which knows which of them this machine has.
+			std::string families;
+			for (auto family : split_string(name, ','))
+			{
+				trim(family);
+				if (family.size() >= 2 && (family.front() == '"' || family.front() == '\'') &&
+				    family.back() == family.front())
+					family = family.substr(1, family.size() - 2);
+				trim(family);
+				if (family.empty()) continue;
+				if (!families.empty()) families += ',';
+				families += family;
+			}
 
 			font_desc def;
-			def.face = fonts.empty() ? get_default_font_name() : fonts.front();
+			def.face = families.empty() ? get_default_font_name() : families;
 			def.size = size;
 			def.weight = fw;
 			def.italic = fs == font_style_italic;
@@ -2059,44 +2852,67 @@ namespace webvis
 
 	int document::render(const int max_width, const render_type rt)
 	{
+		update_styles_if_needed();
+		if (m_layout_tree_dirty) build_layout_tree();
+		m_layout_counts = {};
+		m_display_list_dirty = true;
+		m_layout_needed = false;
+		m_last_render_width = max_width;
+
 		const auto started = std::chrono::steady_clock::now();
 		int ret = 0;
-		if (m_root)
+		if (m_layout_root)
 		{
 			if (rt == render_fixed_only)
 			{
 				m_fixed_boxes.clear();
-				m_root->render_positioned(rt);
+				m_layout_root->render_positioned(rt);
 			}
 			else
 			{
-				ret = m_root->render(0, 0, max_width);
-				if (m_root->fetch_positioned())
+				ret = m_layout_root->render(0, 0, max_width);
+				if (m_layout_root->fetch_positioned())
 				{
 					m_fixed_boxes.clear();
-					m_root->render_positioned(rt);
+					m_layout_root->render_positioned(rt);
 				}
 				m_size.width = 0;
 				m_size.height = 0;
-				m_root->calc_document_size(m_size);
+				m_layout_root->calc_document_size(m_size);
 			}
 		}
-		m_view.diagnostic(std::format("RENDER {} us", std::chrono::duration_cast<std::chrono::microseconds>(
-														  std::chrono::steady_clock::now() - started)
-		                                                  .count()));
+		m_view.diagnostic(std::format(
+			"RENDER {} us ({} boxes laid out, {} put back)",
+			std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - started).count(),
+			m_layout_counts.laid_out, m_layout_counts.reused));
 		return ret;
 	}
 
 	void document::draw(renderer& renderer, const int x, const int y, const position* clip)
 	{
-		if (m_root)
-		{
-			m_root->draw(renderer, x, y, clip);
-			m_root->draw_stacking_context(renderer, x, y, clip, true);
-		}
+		if ((m_layout_needed || m_layout_tree_dirty) && m_last_render_width > 0) render(m_last_render_width);
+		if (!m_layout_root) return;
+		if (m_display_list_dirty) record_display_list();
+		m_display_list.replay(renderer, x, y, clip);
 	}
 
-	int document::cvt_units(const std::string& str, const int fontSize, bool* is_percent /*= 0*/)
+	void document::record_display_list()
+	{
+		m_display_list_dirty = false;
+		m_display_list.clear();
+		if (!m_layout_root) return;
+
+		const auto started = std::chrono::steady_clock::now();
+		const auto& everything = display_list::everything();
+		m_layout_root->draw(m_display_list, 0, 0, &everything);
+		m_layout_root->draw_stacking_context(m_display_list, 0, 0, &everything, true);
+		m_view.diagnostic(std::format(
+			"PAINT LIST {} us ({} items)",
+			std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - started).count(),
+			m_display_list.size()));
+	}
+
+	int document::cvt_units(const std::string& str, const int fontSize, bool* is_percent /*= 0*/) const
 	{
 		if (str.empty()) return 0;
 
@@ -2110,16 +2926,21 @@ namespace webvis
 		return cvt_units(val, fontSize);
 	}
 
-	int document::cvt_units(css_length& val, const int fontSize, const int size)
+	int document::cvt_units(css_length& val, const int fontSize, const int size) const
 	{
 		if (val.is_predefined())
 		{
 			return 0;
 		}
+		const float viewport_width = static_cast<float>(m_client_pos.width);
+		const float viewport_height = static_cast<float>(m_client_pos.height);
 		if (val.is_calc())
 		{
 			// calc() keeps its own percentage and fixed parts and never sets m_units,
-			// so the switch below would read a value that was never stored.
+			// so the switch below would read a value that was never stored. Its
+			// font- and viewport-relative terms are folded into the fixed part here.
+			val.resolve_calc(static_cast<float>(fontSize), static_cast<float>(get_default_font_size()), viewport_width,
+			                 viewport_height);
 			return val.calc_percent(size);
 		}
 		int ret = 0;
@@ -2130,40 +2951,48 @@ namespace webvis
 			ret = round_f(val.val() * fontSize);
 			val.set_value(static_cast<float>(ret), css_units_px);
 			break;
+		case css_units_ex:
+			ret = round_f(val.val() * fontSize / 2.0f);
+			val.set_value(static_cast<float>(ret), css_units_px);
+			break;
 		case css_units_rem:
 			ret = round_f(val.val() * get_default_font_size());
 			val.set_value(static_cast<float>(ret), css_units_px);
 			break;
 		case css_units_vw:
-			ret = round_f(val.val() * viewport_size().width / 100.0f);
+			ret = round_f(val.val() * viewport_width / 100.0f);
 			val.set_value(static_cast<float>(ret), css_units_px);
 			break;
 		case css_units_vh:
-			ret = round_f(val.val() * viewport_size().height / 100.0f);
+			ret = round_f(val.val() * viewport_height / 100.0f);
 			val.set_value(static_cast<float>(ret), css_units_px);
 			break;
 		case css_units_vmin:
-			ret = round_f(val.val() * std::min(viewport_size().width, viewport_size().height) / 100.0f);
+			ret = round_f(val.val() * std::min(viewport_width, viewport_height) / 100.0f);
 			val.set_value(static_cast<float>(ret), css_units_px);
 			break;
 		case css_units_vmax:
-			ret = round_f(val.val() * std::max(viewport_size().width, viewport_size().height) / 100.0f);
+			ret = round_f(val.val() * std::max(viewport_width, viewport_height) / 100.0f);
 			val.set_value(static_cast<float>(ret), css_units_px);
 			break;
 		case css_units_pt:
-			ret = pt_to_px(static_cast<int>(val.val()));
+			ret = pt_to_px(val.val());
+			val.set_value(static_cast<float>(ret), css_units_px);
+			break;
+		case css_units_pc:
+			ret = pt_to_px(val.val() * 12);
 			val.set_value(static_cast<float>(ret), css_units_px);
 			break;
 		case css_units_in:
-			ret = pt_to_px(static_cast<int>(val.val() * 72));
+			ret = pt_to_px(val.val() * 72);
 			val.set_value(static_cast<float>(ret), css_units_px);
 			break;
 		case css_units_cm:
-			ret = pt_to_px(static_cast<int>(val.val() * 0.3937 * 72));
+			ret = pt_to_px(val.val() * 72 / 2.54f);
 			val.set_value(static_cast<float>(ret), css_units_px);
 			break;
 		case css_units_mm:
-			ret = pt_to_px(static_cast<int>(val.val() * 0.3937 * 72) / 10);
+			ret = pt_to_px(val.val() * 72 / 25.4f);
 			val.set_value(static_cast<float>(ret), css_units_px);
 			break;
 		default: ret = static_cast<int>(val.val()); break;
@@ -2184,25 +3013,33 @@ namespace webvis
 	// Walks the laid-out tree and reports structure plus geometry that no correct
 	// layout should produce. Uses box geometry only, so it needs no window and is
 	// reproducible whenever the layout is.
+	// What the cascade declared for the element a box belongs to, as the diagnostics show it.
+	static std::string declared_value(const layout_box* box, const prop_id id, const bool inherited = false,
+	                                  const std::string_view def = {})
+	{
+		const auto* el = box->get_element();
+		return el ? el->get_style_property(id, inherited, def) : std::string(def);
+	}
+
 	layout_stats document::analyse_layout(std::vector<std::string>* samples) const
 	{
 		layout_stats st;
-		if (!m_root) return st;
+		if (!m_layout_root) return st;
 
 		constexpr int max_samples = 12;
 		const int viewport = m_client_pos.width;
 
-		const auto note = [&](const std::string& what, const element* el, const int x, const int y)
+		const auto note = [&](const std::string& what, const layout_box* el, const int x, const int y)
 		{
 			if (!samples || static_cast<int>(samples->size()) >= max_samples) return;
-			samples->push_back(std::format("{}: <{} id='{}' class='{}'> x={} y={} {}x{} display={}", what,
-			                               el->get_tag_name(), el->get_attr("id"), el->get_attr("class"), x, y,
-			                               el->width(), el->height(), el->get_style_property(prop_id::display, false)));
+			samples->push_back(std::format("{}: <{} id='{}' class='{}'> x={} y={} {}x{} display={}", what, el->tag(),
+			                               el->attr("id"), el->attr("class"), x, y, el->width(), el->height(),
+			                               declared_value(el, prop_id::display)));
 		};
 
-		std::function<void(const element*, int, int, int, bool)> visit = [&](const element* el, const int parent_x,
-		                                                                     const int parent_y, const int depth,
-		                                                                     const bool ancestors_visible)
+		std::function<void(const layout_box*, int, int, int, bool)> visit =
+			[&](const layout_box* el, const int parent_x, const int parent_y, const int depth,
+		        const bool ancestors_visible)
 		{
 			const int x = parent_x + el->left();
 			const int y = parent_y + el->top();
@@ -2250,7 +3087,7 @@ namespace webvis
 			{
 				++st.elements;
 
-				if (el->get_tag_name() == "img")
+				if (el->tag() == "img")
 				{
 					++st.images;
 					// Only width is judged: height comes from the bitmap's aspect
@@ -2299,7 +3136,20 @@ namespace webvis
 				visit(el->get_child(static_cast<int>(i)), content_x, content_y, depth + 1, visible);
 		};
 
-		visit(m_root.get(), 0, 0, 0, true);
+		visit(m_layout_root.get(), 0, 0, 0, true);
+
+		// What display: none hides generates no box, so its elements are counted instead.
+		std::function<void(const element*)> count_hidden = [&](const element* el)
+		{
+			for (size_t i = 0; i < el->get_children_count(); ++i)
+			{
+				const auto* child = el->get_child(static_cast<int>(i));
+				if (child->is_text_node()) continue;
+				if (child->get_display() == display_none) ++st.hidden_subtrees;
+				else count_hidden(child);
+			}
+		};
+		if (m_root) count_hidden(m_root.get());
 		return st;
 	}
 
@@ -2308,17 +3158,17 @@ namespace webvis
 	std::vector<std::string> document::dump_boxes(const int max_depth) const
 	{
 		std::vector<std::string> lines;
-		if (!m_root) return lines;
+		if (!m_layout_root) return lines;
 
-		std::function<void(const element*, int, int, int)> visit =
-			[&](const element* el, const int parent_x, const int parent_y, const int depth)
+		std::function<void(const layout_box*, int, int, int)> visit =
+			[&](const layout_box* el, const int parent_x, const int parent_y, const int depth)
 		{
 			const int x = parent_x + el->left();
 			const int y = parent_y + el->top();
 
 			if (depth <= max_depth)
 			{
-				const auto text = el->is_text_node() ? el->get_text() : std::string();
+				const auto text = el->is_text_node() ? std::string(el->text()) : std::string();
 				const bool blank = el->is_text_node() && text.find_first_not_of(" \t\r\n") == std::string::npos;
 
 				if (!blank)
@@ -2333,18 +3183,18 @@ namespace webvis
 					}
 					else
 					{
-						label = "<" + el->get_tag_name();
-						const auto id = el->get_attr("id");
-						const auto cls = el->get_attr("class");
+						label = "<" + el->tag();
+						const auto id = el->attr("id");
+						const auto cls = el->attr("class");
 						if (!id.empty()) label += std::format(" id={}", id);
 						if (!cls.empty()) label += std::format(" class={}", cls.substr(0, 40));
 						label += ">";
 					}
 
-					lines.push_back(std::format("{}{} [{},{} {}x{}] {}", std::string(depth * 2, ' '), label, x, y,
-					                            el->width(), el->height(),
-					                            el->is_text_node() ? std::string()
-					                                               : el->get_style_property(prop_id::display, false)));
+					lines.push_back(
+						std::format("{}{} [{},{} {}x{}] {}", std::string(depth * 2, ' '), label, x, y, el->width(),
+					                el->height(),
+					                el->is_text_node() ? std::string() : declared_value(el, prop_id::display)));
 				}
 			}
 
@@ -2354,7 +3204,7 @@ namespace webvis
 				visit(el->get_child(static_cast<int>(i)), content_x, content_y, depth + 1);
 		};
 
-		visit(m_root.get(), 0, 0, 0);
+		visit(m_layout_root.get(), 0, 0, 0);
 		return lines;
 	}
 
@@ -2411,12 +3261,12 @@ namespace webvis
 		                              m_client_pos.width, m_client_pos.height, width(), height());
 		bool first = true;
 
-		std::function<void(const element*, int, int)> visit =
-			[&](const element* el, const int parent_x, const int parent_y)
+		std::function<void(const layout_box*, int, int)> visit =
+			[&](const layout_box* el, const int parent_x, const int parent_y)
 		{
 			const int outer_x = parent_x + el->left();
 			const int outer_y = parent_y + el->top();
-			const auto key = el->get_attr("data-probe");
+			const auto key = el->attr("data-probe");
 
 			if (!key.empty())
 			{
@@ -2425,7 +3275,7 @@ namespace webvis
 				out += "{\"key\":";
 				append_json_string(out, key);
 				out += ",\"tag\":";
-				append_json_string(out, el->get_tag_name());
+				append_json_string(out, el->tag());
 				out += std::format(",\"rect\":{{\"x\":{},\"y\":{},\"width\":{},\"height\":{}}},\"display\":",
 				                   outer_x + el->margin_left(), outer_y + el->margin_top(),
 				                   el->width() - el->margin_left() - el->margin_right(),
@@ -2435,7 +3285,7 @@ namespace webvis
 				append_json_string(out, indexed_value(element_position_strings,
 				                                      static_cast<int>(el->get_element_position())));
 				out += ",\"boxSizing\":";
-				append_json_string(out, el->get_style_property(prop_id::box_sizing, false, "content-box"));
+				append_json_string(out, declared_value(el, prop_id::box_sizing, false, "content-box"));
 				out += ",\"overflowX\":";
 				append_json_string(out, indexed_value(overflow_strings, static_cast<int>(el->get_overflow())));
 				out += ",\"overflowY\":";
@@ -2447,7 +3297,7 @@ namespace webvis
 				out += ",\"border\":";
 				append_edges(out, el->get_borders());
 				out += ",\"fontFamily\":";
-				append_json_string(out, el->get_style_property(prop_id::font_family, true));
+				append_json_string(out, declared_value(el, prop_id::font_family, true));
 				out += std::format(",\"fontSize\":{},\"lineHeight\":{}}}", el->get_font_size(), el->line_height());
 			}
 
@@ -2457,7 +3307,7 @@ namespace webvis
 				visit(el->get_child(static_cast<int>(i)), content_x, content_y);
 		};
 
-		if (m_root) visit(m_root.get(), 0, 0);
+		if (m_layout_root) visit(m_layout_root.get(), 0, 0);
 		out += "]}";
 		return out;
 	}
@@ -2489,7 +3339,7 @@ namespace webvis
 			return false;
 		}
 
-		element* over_el = m_root->get_element_by_point(x, y, client_x, client_y);
+		element* over_el = element_at(x, y, client_x, client_y);
 
 		bool state_was_changed = false;
 
@@ -2523,7 +3373,7 @@ namespace webvis
 
 		if (state_was_changed)
 		{
-			return m_root->find_styles_changes(redraw_boxes, 0, 0);
+			return m_root->find_styles_changes(redraw_boxes);
 		}
 
 		return false;
@@ -2539,7 +3389,7 @@ namespace webvis
 		{
 			if (m_over_element->on_mouse_leave())
 			{
-				return m_root->find_styles_changes(redraw_boxes, 0, 0);
+				return m_root->find_styles_changes(redraw_boxes);
 			}
 		}
 		return false;
@@ -2547,19 +3397,18 @@ namespace webvis
 
 	int document::anchor_top(const std::string_view name) const
 	{
-		if (!m_root || name.empty()) return -1;
+		if (!m_layout_root || name.empty()) return -1;
 
 		int found = -1;
 
 		// A child's box is relative to its parent's content box, as in dump_boxes.
-		std::function<bool(const element*, int)> visit = [&](const element* el, const int parent_content_y)
+		std::function<bool(const layout_box*, int)> visit = [&](const layout_box* el, const int parent_content_y)
 		{
 			if (el->get_display() == display_none) return false;
 
 			const int top = parent_content_y + el->top();
 
-			if (!el->is_text_node() &&
-			    (el->get_attr("id") == name || (el->get_tag_name() == "a" && el->get_attr("name") == name)))
+			if (!el->is_text_node() && (el->attr("id") == name || (el->tag() == "a" && el->attr("name") == name)))
 			{
 				found = top + el->margin_top();
 				return true;
@@ -2573,8 +3422,142 @@ namespace webvis
 			return false;
 		};
 
-		visit(m_root.get(), 0);
+		visit(m_layout_root.get(), 0);
 		return found;
+	}
+
+	position document::link_box(const std::string_view text) const
+	{
+		if (!m_layout_root || text.empty()) return {};
+
+		position found;
+		// A child's box is relative to its parent's content box, as in dump_boxes.
+		std::function<bool(const layout_box*, int, int, const layout_box*)> visit =
+			[&](const layout_box* el, const int parent_x, const int parent_y, const layout_box* link)
+		{
+			if (!el->is_visible() && !el->is_text_node()) return false;
+
+			const int x = parent_x + el->left();
+			const int y = parent_y + el->top();
+
+			if (link && el->is_text_node() && !el->is_white_space() && el->width() > 0)
+			{
+				found = position(x, y, el->width(), el->height());
+				return true;
+			}
+
+			if (!link && el->tag() == "a" && !el->attr("href").empty() &&
+			    el->get_element()->get_text().find(text) != std::string::npos)
+				link = el;
+
+			for (size_t i = 0; i < el->get_children_count(); ++i)
+				if (visit(el->get_child(static_cast<int>(i)), x + el->content_margins_left(),
+				          y + el->content_margins_top(), link))
+					return true;
+
+			return false;
+		};
+
+		visit(m_layout_root.get(), 0, 0, nullptr);
+		return found;
+	}
+
+	std::vector<std::vector<position>> document::find_text(const std::string_view needle)
+	{
+		std::vector<std::vector<position>> result;
+		if (!m_layout_root || needle.empty()) return result;
+
+		// The page's text in reading order, each word and space with where it was laid out and where it starts in
+		// the text.
+		struct run
+		{
+			layout_box* box = nullptr;
+			position pos;
+			size_t start = 0;
+			size_t length = 0;
+		};
+		std::vector<run> runs;
+		std::string text;
+
+		std::function<void(layout_box*, int, int)> visit = [&](layout_box* el, const int parent_x, const int parent_y)
+		{
+			if (!el->is_visible() && !el->is_text_node()) return;
+			// A box that hides what overflows it, with no room to show any, as pages hide the labels they keep for
+			// screen readers, shows nothing to find.
+			if (!el->is_text_node() && el->computed().overflow > overflow_visible &&
+			    (el->width() - el->content_margins_left() - el->content_margins_right() <= 1 ||
+			     el->height() - el->content_margins_top() - el->content_margins_bottom() <= 1))
+				return;
+			const int x = parent_x + el->left();
+			const int y = parent_y + el->top();
+
+			if (el->is_text_node())
+			{
+				if (el->width() <= 0) return;
+				const position pos(x, y, el->width(), el->height());
+				if (el->is_white_space())
+				{
+					if (text.empty() || text.back() == ' ' || text.back() == '\n') return;
+					runs.push_back({el, pos, text.size(), 1});
+					text += ' ';
+					return;
+				}
+				// A word below the last with no space between them starts another block of text.
+				if (!runs.empty() && text.back() != ' ' && pos.y >= runs.back().pos.bottom()) text += '\n';
+				const auto word = el->text();
+				runs.push_back({el, pos, text.size(), word.size()});
+				text += word;
+				return;
+			}
+
+			for (size_t i = 0; i < el->get_children_count(); ++i)
+				visit(el->get_child(static_cast<int>(i)), x + el->content_margins_left(),
+				      y + el->content_margins_top());
+		};
+		visit(m_layout_root.get(), 0, 0);
+
+		const auto lower = [](std::string_view s)
+		{
+			std::string out(s);
+			for (auto& c : out)
+				if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+			return out;
+		};
+		const auto haystack = lower(text);
+		const auto wanted = lower(needle);
+
+		size_t next_run = 0;
+		for (auto at = haystack.find(wanted); at != std::string::npos; at = haystack.find(wanted, at + wanted.size()))
+		{
+			const auto end = at + wanted.size();
+			std::vector<position> boxes;
+			while (next_run < runs.size() && runs[next_run].start + runs[next_run].length <= at) ++next_run;
+
+			for (auto i = next_run; i < runs.size() && runs[i].start < end; ++i)
+			{
+				const auto& r = runs[i];
+				const auto from = std::max(at, r.start) - r.start;
+				const auto to = std::min(end, r.start + r.length) - r.start;
+				if (from >= to) continue;
+
+				auto box = r.pos;
+				// Part of a word: as far across as the text before it, as wide as the part.
+				if (!r.box->is_white_space() && (from > 0 || to < r.length))
+				{
+					const auto word = r.box->text();
+					const auto font = r.box->get_font();
+					const auto before = from > 0 ? text_width(word.substr(0, from), font) : 0;
+					const auto through = text_width(word.substr(0, to), font);
+					box.x += before;
+					box.width = std::max(1, through - before);
+				}
+				boxes.push_back(box);
+			}
+
+			if (!boxes.empty()) result.push_back(std::move(boxes));
+		}
+
+		return result;
 	}
 
 	bool document::on_lbutton_down(const int x, const int y, const int client_x, const int client_y,
@@ -2585,7 +3568,7 @@ namespace webvis
 			return false;
 		}
 
-		element* over_el = m_root->get_element_by_point(x, y, client_x, client_y);
+		element* over_el = element_at(x, y, client_x, client_y);
 
 		bool state_was_changed = false;
 
@@ -2623,7 +3606,7 @@ namespace webvis
 
 		if (state_was_changed)
 		{
-			return m_root->find_styles_changes(redraw_boxes, 0, 0);
+			return m_root->find_styles_changes(redraw_boxes);
 		}
 
 		return false;
@@ -2641,7 +3624,7 @@ namespace webvis
 		{
 			if (m_over_element->on_lbutton_up())
 			{
-				return root->find_styles_changes(redraw_boxes, 0, 0);
+				return root->find_styles_changes(redraw_boxes);
 			}
 		}
 		return false;
@@ -2680,7 +3663,19 @@ namespace webvis
 
 	void document::set_caption(const std::string& caption)
 	{
-		m_caption = caption;
+		// Whitespace in a title collapses, as in its text.
+		std::string title;
+		for (const auto c : caption)
+		{
+			const bool space = c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f';
+			if (space && (title.empty() || title.back() == ' ')) continue;
+			title.push_back(space ? ' ' : c);
+		}
+		while (!title.empty() && title.back() == ' ') title.pop_back();
+
+		if (title == m_caption) return;
+		m_caption = title;
+		m_view.title_changed(m_caption);
 	}
 
 	void document::set_base_url(const std::string& base_url)
@@ -2715,11 +3710,12 @@ namespace webvis
 			const std::string media(el->get_attr("media", "all"));
 			// Trigger an asynchronous CSS download. import_css already handles base path
 			// resolution, parsing, and applying the rules to the live DOM.
-			import_css(href, m_base_path, media);
+			import_css(href, m_base_path, media, next_sheet());
 		}
 	}
 
-	void document::import_css(const std::string& url, const std::string& baseurl, const std::string& media)
+	void document::import_css(const std::string& url, const std::string& baseurl, const std::string& media,
+	                          const int sheet)
 	{
 		auto base_path = baseurl;
 
@@ -2732,7 +3728,7 @@ namespace webvis
 		auto pThis = shared_from_this();
 		m_view.resource_started("stylesheet", css_url);
 
-		m_host.load_resource(resource_kind::stylesheet, css_url, [pThis, css_url, media](resource_result result)
+		m_host.load_resource(resource_kind::stylesheet, css_url, [pThis, css_url, media, sheet](resource_result result)
 		{
 			if (!result.ok || result.text.empty())
 			{
@@ -2744,7 +3740,7 @@ namespace webvis
 			pThis->m_view.diagnostic(std::format("Stylesheet downloaded: {} bytes: {}", css_text.size(), css_url));
 
 			const auto selectors_before = pThis->m_styles.selectors().size();
-			pThis->add_stylesheet(css_text, css_url, media);
+			pThis->add_stylesheet(css_text, css_url, media, sheet);
 			pThis->m_styles.sort_selectors();
 			pThis->m_view.diagnostic(std::format("Stylesheet parsed: {} selectors added, {} total: {}",
 			                                     pThis->m_styles.selectors().size() - selectors_before,
@@ -2792,6 +3788,8 @@ namespace webvis
 				pThis->m_view.diagnostic(std::format("Image loaded: {}x{}: {}", dim.width, dim.height, image_url));
 
 				pThis->m_images[image_url] = std::move(result.image);
+				pThis->m_display_list_dirty = true;
+				if (pThis->m_layout_root) pThis->m_layout_root->image_arrived(image_url);
 				pThis->m_view.resource_finished("image", image_url, true);
 				pThis->m_view.layout();
 			});
@@ -2805,9 +3803,13 @@ namespace webvis
 
 	image_ptr document::find_image(const std::string& url, const std::string& base)
 	{
-		const auto image_url = make_url(url, base.empty() ? m_base_path : base);
-		const auto found = m_images.find(image_url);
+		const auto found = m_images.find(image_url(url, base));
 		return found != m_images.end() ? found->second : nullptr;
+	}
+
+	std::string document::image_url(const std::string& src, const std::string& base) const
+	{
+		return make_url(src, base.empty() ? m_base_path : base);
 	}
 
 	bool document::is_image_cached(const std::string& src, const std::string& baseurl)
@@ -2818,17 +3820,21 @@ namespace webvis
 
 	int document::text_width(const std::string_view text, const font_handle hFont)
 	{
-		return m_host.text_width(hFont, text);
+		if (const auto it = m_text_widths.find(std::pair<font_handle, std::string_view>(hFont, text));
+		    it != m_text_widths.end())
+			return it->second;
+		const int width = m_host.text_width(hFont, text);
+		m_text_widths.emplace(std::make_pair(hFont, std::string(text)), width);
+		return width;
 	}
 
-	int document::pt_to_px(const int pt)
+	int document::pt_to_px(const float pt)
 	{
-		return pt * viewport_dpi() / 72;
+		return round_f(pt * 96.0f / 72.0f);
 	}
 
-	void document::get_media_features(media_features& media)
+	void document::get_media_features(media_features& media) const
 	{
-		const auto dpi = viewport_dpi();
 		const auto sz = viewport_size();
 
 		media.type = media_type_screen;
@@ -2836,8 +3842,9 @@ namespace webvis
 		media.height = m_client_pos.height;
 		media.color = 8;
 		media.monochrome = 0;
-		media.color_index = 256;
-		media.resolution = dpi;
+		media.color_index = 0;
+		// Layout is in CSS pixels, one to a device pixel.
+		media.resolution = 96;
 		media.device_width = sz.width;
 		media.device_height = sz.height;
 	}

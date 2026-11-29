@@ -1,4 +1,11 @@
 {
   "schema": 1,
-  "dependencies": {}
+  "dependencies": {
+    "libdesktop": {
+      "url": "https://github.com/ZacWalk/libdesktop.git",
+      "commit": "9dc5619e4ec15cdfc052148fc254a77e372423d5",
+      "method": "application",
+      "sibling": "../libdesktop"
+    }
+  }
 }

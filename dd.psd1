@@ -11,6 +11,10 @@
             debug = 'debug'
             release = 'release'
         }
+        'x64-linux' = @{
+            debug = 'linux-debug'
+            release = 'linux-release'
+        }
     }
     targets = @(
         @{
@@ -20,7 +24,7 @@
             'test-label' = 'potato'
             'debug-path' = 'build/debug/{libprefix}webvis{lib}'
             'release-path' = 'build/release/{libprefix}webvis{lib}'
-            platforms = @('x64-windows')
+            platforms = @('x64-windows', 'x64-linux')
         },
         @{
             id = 'app'
