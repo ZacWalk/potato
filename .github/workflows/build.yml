@@ -14,20 +14,10 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           persist-credentials: false
 
-      # The vendored dd runtime locates Visual Studio, enters the MSVC
-      # environment and uses the CMake and Ninja that ship with it.
-      - name: Validate pinned dependency declarations
-        shell: pwsh
-        run: ./dd.ps1 dep install --non-interactive
-
-      - name: Check native toolchain
-        shell: pwsh
-        run: ./dd.ps1 doctor --non-interactive
-
       - name: Build and test Debug and Release
         shell: pwsh
-        run: ./dd.ps1 test --non-interactive
+        run: .\dd.ps1 test

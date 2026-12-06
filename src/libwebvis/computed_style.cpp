@@ -305,6 +305,358 @@ namespace webvis
 		return entry.style;
 	}
 
+	namespace
+	{
+		struct style_eval_ctx
+		{
+			document& doc;
+			const declared_values& declared;
+			computed_style& cs;
+			const computed_style* parent;
+			int font_size;
+			bool (&border_color_set)[4];
+			bool& display_declared;
+			bool& masked;
+
+			css_length resolve(css_length length) const
+			{
+				doc.cvt_units(length, font_size);
+				return length;
+			}
+
+			template <typename T>
+			static T keyword_of(const css_value& v, const T fallback)
+			{
+				return v.type == css_value::kind::keyword && v.keyword >= 0 ? static_cast<T>(v.keyword) : fallback;
+			}
+
+			template <typename T>
+			void own(T computed_style::* field, const css_value& v, const T& value) const
+			{
+				const auto k = v.type;
+				if (k == css_value::kind::inherit) cs.*field = parent ? parent->*field : computed_style::initial().*field;
+				else if (k != css_value::kind::initial && k != css_value::kind::unset) cs.*field = value;
+			}
+
+			void own_length(css_length& field, const css_length& parent_value, const css_value& v) const
+			{
+				if (v.type == css_value::kind::inherit) field = parent ? parent_value : field;
+				else if (v.type == css_value::kind::length) field = resolve(v.length);
+			}
+		};
+
+		bool apply_inherited_property(const style_eval_ctx& ctx, const prop_id id, const css_value& v,
+		                              const std::string_view text)
+		{
+			auto& inherited = ctx.cs.inherited;
+			const auto kind = v.type;
+			const bool initial = kind == css_value::kind::initial;
+			const bool inherit = kind == css_value::kind::inherit;
+			const bool unset = kind == css_value::kind::unset;
+
+			switch (id)
+			{
+			case prop_id::color:
+				if (initial) inherited.color = ctx.doc.get_def_color();
+				else if (kind == css_value::kind::color) inherited.color = v.color;
+				return true;
+			case prop_id::font_family:
+				if (initial) inherited.font_family.clear();
+				else if (kind == css_value::kind::text) inherited.font_family = std::string(text);
+				return true;
+			case prop_id::font_weight:
+				if (initial) inherited.font_weight = 400;
+				else inherited.font_weight = font_weight_of(v, inherited.font_weight);
+				return true;
+			case prop_id::font_style:
+				if (initial) inherited.font_style = "normal";
+				else if (kind == css_value::kind::keyword) inherited.font_style = v.keyword == 1 ? "italic" : "normal";
+				return true;
+			case prop_id::text_decoration:
+				if (initial) inherited.text_decoration = "none";
+				else if (kind == css_value::kind::text) inherited.text_decoration = std::string(text);
+				return true;
+			case prop_id::line_height:
+				if (initial || (kind == css_value::kind::length && v.length.is_predefined()))
+				{
+					inherited.line_height = line_height_kind::normal;
+				}
+				else if (kind == css_value::kind::length && !v.length.is_calc() && v.length.units() == css_units_none)
+				{
+					inherited.line_height = line_height_kind::number;
+					inherited.line_height_value = v.length.val();
+				}
+				else if (kind == css_value::kind::length)
+				{
+					auto length = v.length;
+					inherited.line_height = line_height_kind::pixels;
+					inherited.line_height_value = static_cast<float>(ctx.doc.cvt_units(length, ctx.font_size, ctx.font_size));
+				}
+				return true;
+			case prop_id::text_align:
+				inherited.text_align = initial ? text_align_left : style_eval_ctx::keyword_of(v, inherited.text_align);
+				return true;
+			case prop_id::white_space:
+				inherited.white_space = initial ? white_space_normal : style_eval_ctx::keyword_of(v, inherited.white_space);
+				return true;
+			case prop_id::visibility:
+				inherited.visibility = initial ? visibility_visible : style_eval_ctx::keyword_of(v, inherited.visibility);
+				return true;
+			case prop_id::text_transform:
+				inherited.text_transform =
+					initial ? text_transform_none : style_eval_ctx::keyword_of(v, inherited.text_transform);
+				return true;
+			case prop_id::list_style_type:
+				inherited.list_style_type =
+					initial ? list_style_type_disc : style_eval_ctx::keyword_of(v, inherited.list_style_type);
+				return true;
+			case prop_id::list_style_position:
+				inherited.list_style_position =
+					initial ? list_style_position_outside : style_eval_ctx::keyword_of(v, inherited.list_style_position);
+				return true;
+			case prop_id::list_style_image:
+				if (!inherit && !unset)
+				{
+					inherited.list_style_image = initial || is_equal(text, "none") ? std::string() : std::string(text);
+					inherited.list_style_image_baseurl = std::string(ctx.declared.get(prop_id::list_style_image_baseurl));
+				}
+				return true;
+			case prop_id::cursor:
+				if (initial) inherited.cursor = "auto";
+				else if (kind == css_value::kind::text) inherited.cursor = std::string(text);
+				return true;
+			case prop_id::text_indent:
+				if (initial) inherited.text_indent.fromString("0", "0");
+				else if (kind == css_value::kind::length) inherited.text_indent = ctx.resolve(v.length);
+				return true;
+			case prop_id::border_collapse:
+				inherited.border_collapse =
+					initial ? border_collapse_separate : style_eval_ctx::keyword_of(v, inherited.border_collapse);
+				return true;
+			case prop_id::caption_side:
+				inherited.caption_side = initial ? caption_side_top : style_eval_ctx::keyword_of(v, inherited.caption_side);
+				return true;
+			case prop_id::potato_border_spacing_x:
+				if (initial) inherited.border_spacing_x.set_value(0, css_units_px);
+				else if (kind == css_value::kind::length) inherited.border_spacing_x = ctx.resolve(v.length);
+				return true;
+			case prop_id::potato_border_spacing_y:
+				if (initial) inherited.border_spacing_y.set_value(0, css_units_px);
+				else if (kind == css_value::kind::length) inherited.border_spacing_y = ctx.resolve(v.length);
+				return true;
+			default: return false;
+			}
+		}
+
+		bool apply_box_property(const style_eval_ctx& ctx, const prop_id id, const css_value& v)
+		{
+			auto& cs = ctx.cs;
+			const auto* parent = ctx.parent;
+			const auto kind = v.type;
+			const bool initial = kind == css_value::kind::initial;
+			const bool inherit = kind == css_value::kind::inherit;
+			const bool unset = kind == css_value::kind::unset;
+
+			switch (id)
+			{
+			case prop_id::display:
+				ctx.display_declared = true;
+				if (inherit && parent)
+				{
+					cs.display = parent->display;
+					cs.grid_container = parent->grid_container;
+					cs.flow_root = parent->flow_root;
+				}
+				else if (kind == css_value::kind::keyword)
+				{
+					switch (v.keyword)
+					{
+					case css_display_grid: cs.display = display_block, cs.grid_container = true; break;
+					case css_display_inline_grid: cs.display = display_inline_block, cs.grid_container = true; break;
+					case css_display_flow_root: cs.display = display_block, cs.flow_root = true; break;
+					case css_display_contents: cs.display = display_contents; break;
+					default: cs.display = v.keyword >= 0 ? static_cast<style_display>(v.keyword) : display_inline;
+					}
+				}
+				return true;
+			case prop_id::position: ctx.own(&computed_style::position, v, style_eval_ctx::keyword_of(v, element_position_static)); return true;
+			case prop_id::float_: ctx.own(&computed_style::float_side, v, style_eval_ctx::keyword_of(v, float_none)); return true;
+			case prop_id::clear: ctx.own(&computed_style::clear, v, style_eval_ctx::keyword_of(v, clear_none)); return true;
+			case prop_id::overflow: ctx.own(&computed_style::overflow, v, style_eval_ctx::keyword_of(v, overflow_visible)); return true;
+			case prop_id::box_sizing: ctx.own(&computed_style::box_sizing, v, style_eval_ctx::keyword_of(v, box_sizing_content_box)); return true;
+			case prop_id::vertical_align: ctx.own(&computed_style::vertical_align, v, style_eval_ctx::keyword_of(v, va_baseline)); return true;
+			case prop_id::z_index: ctx.own(&computed_style::z_index, v, kind == css_value::kind::number ? static_cast<int>(v.number) : 0); return true;
+			case prop_id::width: ctx.own_length(cs.width, parent ? parent->width : cs.width, v); return true;
+			case prop_id::height: ctx.own_length(cs.height, parent ? parent->height : cs.height, v); return true;
+			case prop_id::min_width: ctx.own_length(cs.min_width, parent ? parent->min_width : cs.min_width, v); return true;
+			case prop_id::min_height: ctx.own_length(cs.min_height, parent ? parent->min_height : cs.min_height, v); return true;
+			case prop_id::max_width: ctx.own_length(cs.max_width, parent ? parent->max_width : cs.max_width, v); return true;
+			case prop_id::max_height: ctx.own_length(cs.max_height, parent ? parent->max_height : cs.max_height, v); return true;
+			case prop_id::left: ctx.own_length(cs.offsets.left, parent ? parent->offsets.left : cs.offsets.left, v); return true;
+			case prop_id::right: ctx.own_length(cs.offsets.right, parent ? parent->offsets.right : cs.offsets.right, v); return true;
+			case prop_id::top: ctx.own_length(cs.offsets.top, parent ? parent->offsets.top : cs.offsets.top, v); return true;
+			case prop_id::bottom: ctx.own_length(cs.offsets.bottom, parent ? parent->offsets.bottom : cs.offsets.bottom, v); return true;
+			case prop_id::margin_left: ctx.own_length(cs.margins.left, parent ? parent->margins.left : cs.margins.left, v); return true;
+			case prop_id::margin_right: ctx.own_length(cs.margins.right, parent ? parent->margins.right : cs.margins.right, v); return true;
+			case prop_id::margin_top: ctx.own_length(cs.margins.top, parent ? parent->margins.top : cs.margins.top, v); return true;
+			case prop_id::margin_bottom: ctx.own_length(cs.margins.bottom, parent ? parent->margins.bottom : cs.margins.bottom, v); return true;
+			case prop_id::padding_left: ctx.own_length(cs.padding.left, parent ? parent->padding.left : cs.padding.left, v); return true;
+			case prop_id::padding_right: ctx.own_length(cs.padding.right, parent ? parent->padding.right : cs.padding.right, v); return true;
+			case prop_id::padding_top: ctx.own_length(cs.padding.top, parent ? parent->padding.top : cs.padding.top, v); return true;
+			case prop_id::padding_bottom: ctx.own_length(cs.padding.bottom, parent ? parent->padding.bottom : cs.padding.bottom, v); return true;
+			case prop_id::border_left_width: ctx.own_length(cs.borders.left.width, parent ? parent->borders.left.width : cs.borders.left.width, v); return true;
+			case prop_id::border_right_width: ctx.own_length(cs.borders.right.width, parent ? parent->borders.right.width : cs.borders.right.width, v); return true;
+			case prop_id::border_top_width: ctx.own_length(cs.borders.top.width, parent ? parent->borders.top.width : cs.borders.top.width, v); return true;
+			case prop_id::border_bottom_width: ctx.own_length(cs.borders.bottom.width, parent ? parent->borders.bottom.width : cs.borders.bottom.width, v); return true;
+			case prop_id::border_left_style:
+				if (inherit && parent) cs.borders.left.style = parent->borders.left.style;
+				else if (!initial && !unset) cs.borders.left.style = style_eval_ctx::keyword_of(v, border_style_none);
+				return true;
+			case prop_id::border_right_style:
+				if (inherit && parent) cs.borders.right.style = parent->borders.right.style;
+				else if (!initial && !unset) cs.borders.right.style = style_eval_ctx::keyword_of(v, border_style_none);
+				return true;
+			case prop_id::border_top_style:
+				if (inherit && parent) cs.borders.top.style = parent->borders.top.style;
+				else if (!initial && !unset) cs.borders.top.style = style_eval_ctx::keyword_of(v, border_style_none);
+				return true;
+			case prop_id::border_bottom_style:
+				if (inherit && parent) cs.borders.bottom.style = parent->borders.bottom.style;
+				else if (!initial && !unset) cs.borders.bottom.style = style_eval_ctx::keyword_of(v, border_style_none);
+				return true;
+			case prop_id::border_left_color:
+			case prop_id::border_right_color:
+			case prop_id::border_top_color:
+			case prop_id::border_bottom_color:
+			{
+				const int side = id == prop_id::border_left_color    ? 0
+				                 : id == prop_id::border_right_color ? 1
+				                 : id == prop_id::border_top_color   ? 2
+				                                                     : 3;
+				css_border* const sides[] = {&cs.borders.left, &cs.borders.right, &cs.borders.top, &cs.borders.bottom};
+				if (inherit && parent)
+				{
+					const css_border* const parent_sides[] = {&parent->borders.left, &parent->borders.right,
+					                                          &parent->borders.top, &parent->borders.bottom};
+					sides[side]->color = parent_sides[side]->color;
+					ctx.border_color_set[side] = true;
+				}
+				else if (kind == css_value::kind::color)
+				{
+					sides[side]->color = v.color;
+					ctx.border_color_set[side] = true;
+				}
+				return true;
+			}
+			case prop_id::border_top_left_radius_x: ctx.own_length(cs.borders.radius.top_left_x, cs.borders.radius.top_left_x, v); return true;
+			case prop_id::border_top_left_radius_y: ctx.own_length(cs.borders.radius.top_left_y, cs.borders.radius.top_left_y, v); return true;
+			case prop_id::border_top_right_radius_x: ctx.own_length(cs.borders.radius.top_right_x, cs.borders.radius.top_right_x, v); return true;
+			case prop_id::border_top_right_radius_y: ctx.own_length(cs.borders.radius.top_right_y, cs.borders.radius.top_right_y, v); return true;
+			case prop_id::border_bottom_right_radius_x: ctx.own_length(cs.borders.radius.bottom_right_x, cs.borders.radius.bottom_right_x, v); return true;
+			case prop_id::border_bottom_right_radius_y: ctx.own_length(cs.borders.radius.bottom_right_y, cs.borders.radius.bottom_right_y, v); return true;
+			case prop_id::border_bottom_left_radius_x: ctx.own_length(cs.borders.radius.bottom_left_x, cs.borders.radius.bottom_left_x, v); return true;
+			case prop_id::border_bottom_left_radius_y: ctx.own_length(cs.borders.radius.bottom_left_y, cs.borders.radius.bottom_left_y, v); return true;
+			default: return false;
+			}
+		}
+
+		void apply_visual_and_layout_property(const style_eval_ctx& ctx, const prop_id id, const css_value& v,
+		                                      const std::string_view text)
+		{
+			auto& cs = ctx.cs;
+			const auto* parent = ctx.parent;
+			const auto kind = v.type;
+			const bool initial = kind == css_value::kind::initial;
+			const bool inherit = kind == css_value::kind::inherit;
+			const bool unset = kind == css_value::kind::unset;
+
+			switch (id)
+			{
+			case prop_id::background_color:
+				if (inherit) cs.bg.m_color = parent ? parent->bg.m_color : cs.bg.m_color;
+				else if (kind == css_value::kind::color) cs.bg.m_color = v.color;
+				else if (kind == css_value::kind::keyword) cs.bg.m_color = cs.inherited.color;
+				else if (kind == css_value::kind::text) cs.bg.m_color = web_color();
+				break;
+			case prop_id::background_image:
+				if (inherit) cs.bg.m_image = parent ? parent->bg.m_image : std::string();
+				else if (kind == css_value::kind::text) cs.bg.m_image = css::parse_css_url(std::string(text));
+				break;
+			case prop_id::background_image_baseurl:
+				if (kind == css_value::kind::text) cs.bg.m_baseurl = std::string(text);
+				break;
+			case prop_id::background_position:
+				if (inherit && parent)
+				{
+					cs.bg.m_position.x = parent->bg.m_position.x;
+					cs.bg.m_position.y = parent->bg.m_position.y;
+				}
+				else if (kind == css_value::kind::text)
+				{
+					parse_background_position(std::string(text), cs.bg.m_position);
+					ctx.doc.cvt_units(cs.bg.m_position.x, ctx.font_size);
+					ctx.doc.cvt_units(cs.bg.m_position.y, ctx.font_size);
+				}
+				break;
+			case prop_id::background_size:
+				if (inherit && parent)
+				{
+					cs.bg.m_position.width = parent->bg.m_position.width;
+					cs.bg.m_position.height = parent->bg.m_position.height;
+				}
+				else if (kind == css_value::kind::text)
+				{
+					parse_background_size(std::string(text), cs.bg.m_position);
+					ctx.doc.cvt_units(cs.bg.m_position.width, ctx.font_size);
+					ctx.doc.cvt_units(cs.bg.m_position.height, ctx.font_size);
+				}
+				break;
+			case prop_id::background_repeat:
+				if (inherit && parent) cs.bg.m_repeat = parent->bg.m_repeat;
+				else if (!initial && !unset) cs.bg.m_repeat = style_eval_ctx::keyword_of(v, background_repeat_repeat);
+				break;
+			case prop_id::background_attachment:
+				if (inherit && parent) cs.bg.m_attachment = parent->bg.m_attachment;
+				else if (!initial && !unset) cs.bg.m_attachment = style_eval_ctx::keyword_of(v, background_attachment_scroll);
+				break;
+			case prop_id::background_clip:
+				if (inherit && parent) cs.bg.m_clip = parent->bg.m_clip;
+				else if (!initial && !unset) cs.bg.m_clip = style_eval_ctx::keyword_of(v, background_box_border);
+				break;
+			case prop_id::background_origin:
+				if (inherit && parent) cs.bg.m_origin = parent->bg.m_origin;
+				else if (!initial && !unset) cs.bg.m_origin = style_eval_ctx::keyword_of(v, background_box_padding);
+				break;
+			case prop_id::potato_mask: ctx.masked = kind == css_value::kind::number && v.number == 1; break;
+			case prop_id::flex_direction: ctx.own(&computed_style::flex_direction, v, style_eval_ctx::keyword_of(v, flex_direction_row)); break;
+			case prop_id::flex_wrap: ctx.own(&computed_style::flex_wrap, v, style_eval_ctx::keyword_of(v, flex_wrap_nowrap)); break;
+			case prop_id::justify_content: ctx.own(&computed_style::justify_content, v, style_eval_ctx::keyword_of(v, flex_justify_content_flex_start)); break;
+			case prop_id::align_items: ctx.own(&computed_style::align_items, v, style_eval_ctx::keyword_of(v, flex_align_items_stretch)); break;
+			case prop_id::align_self: ctx.own(&computed_style::align_self, v, style_eval_ctx::keyword_of(v, flex_align_items_stretch)); break;
+			case prop_id::flex_grow: ctx.own(&computed_style::flex_grow, v, kind == css_value::kind::number ? v.number : 0.0f); break;
+			case prop_id::flex_shrink: ctx.own(&computed_style::flex_shrink, v, kind == css_value::kind::number ? v.number : 1.0f); break;
+			case prop_id::flex_basis: ctx.own_length(cs.flex_basis, parent ? parent->flex_basis : cs.flex_basis, v); break;
+			case prop_id::gap:
+				if (inherit && parent) cs.flex_gap = parent->flex_gap;
+				else if (kind == css_value::kind::length) cs.flex_gap = static_cast<int>(ctx.resolve(v.length).val());
+				break;
+			case prop_id::row_gap: ctx.own_length(cs.row_gap, parent ? parent->row_gap : cs.row_gap, v); break;
+			case prop_id::column_gap: ctx.own_length(cs.column_gap, parent ? parent->column_gap : cs.column_gap, v); break;
+			case prop_id::grid_template_columns: ctx.own(&computed_style::grid_template_columns, v, std::string(text)); break;
+			case prop_id::grid_template_rows: ctx.own(&computed_style::grid_template_rows, v, std::string(text)); break;
+			case prop_id::grid_template_areas: ctx.own(&computed_style::grid_template_areas, v, std::string(text)); break;
+			case prop_id::grid_auto_columns: ctx.own(&computed_style::grid_auto_columns, v, std::string(text)); break;
+			case prop_id::grid_auto_rows: ctx.own(&computed_style::grid_auto_rows, v, std::string(text)); break;
+			case prop_id::grid_row_start: ctx.own(&computed_style::grid_row_start, v, std::string(text)); break;
+			case prop_id::grid_row_end: ctx.own(&computed_style::grid_row_end, v, std::string(text)); break;
+			case prop_id::grid_column_start: ctx.own(&computed_style::grid_column_start, v, std::string(text)); break;
+			case prop_id::grid_column_end: ctx.own(&computed_style::grid_column_end, v, std::string(text)); break;
+			case prop_id::content: ctx.own(&computed_style::content, v, std::string(text)); break;
+			default: break;
+			}
+		}
+	}
+
 	void element::compute_style()
 	{
 		const auto& parent_style = m_parent ? m_parent->m_css : computed_style::shared_initial();
@@ -355,8 +707,6 @@ namespace webvis
 			return found == cs.custom_properties->end() ? std::string() : found->second;
 		};
 
-		// A declaration's value: as parsed with its stylesheet or, when it uses var(), now that its variables are
-		// known. A variable that comes to nothing unsets the property.
 		css_value substituted;
 		std::string substituted_text;
 		const auto value_of = [&](const declaration& d) -> std::pair<const css_value*, std::string_view>
@@ -384,368 +734,18 @@ namespace webvis
 			cs.font_size = declared ? font_size_of(value_of(*declared).first, parent_size, default_size, m_doc)
 			                        : parent_size;
 		}
-		const int font_size = cs.font_size;
-		const auto resolve = [&](css_length length)
-		{
-			m_doc.cvt_units(length, font_size);
-			return length;
-		};
 
 		bool border_color_set[4] = {};
 		bool display_declared = false;
 		bool masked = false;
+		const style_eval_ctx ctx{m_doc, m_declared, cs, parent, cs.font_size, border_color_set, display_declared, masked};
 
 		for (const auto* d : m_declared.values())
 		{
 			if (d->id == prop_id::font_size) continue;
 			const auto [v, text] = value_of(*d);
-			const auto kind = v->type;
-			const bool initial = kind == css_value::kind::initial;
-			const bool inherit = kind == css_value::kind::inherit;
-			const bool unset = kind == css_value::kind::unset;
-			const auto keyword = [&](const auto fallback) -> decltype(fallback)
-			{
-				return kind == css_value::kind::keyword && v->keyword >= 0 ? static_cast<decltype(fallback)>(v->keyword)
-				                                                           : fallback;
-			};
-			// A property that is not inherited: inherit takes the parent's value, initial and unset leave the
-			// initial one, and anything else is this declaration's.
-			const auto own = [&](auto computed_style::* field, const auto& value)
-			{
-				if (inherit) cs.*field = parent ? parent->*field : computed_style::initial().*field;
-				else if (!initial && !unset) cs.*field = value;
-			};
-			const auto own_length = [&](css_length& field, const css_length& parent_value)
-			{
-				if (inherit) field = parent ? parent_value : field;
-				else if (kind == css_value::kind::length) field = resolve(v->length);
-			};
-
-			switch (d->id)
-			{
-			// The inherited properties: inherit and unset keep the parent's value, as an unread one does.
-			case prop_id::color:
-				if (initial) inherited.color = m_doc.get_def_color();
-				else if (kind == css_value::kind::color) inherited.color = v->color;
-				break;
-			case prop_id::font_family:
-				if (initial) inherited.font_family.clear();
-				else if (kind == css_value::kind::text) inherited.font_family = std::string(text);
-				break;
-			case prop_id::font_weight:
-				if (initial) inherited.font_weight = 400;
-				else inherited.font_weight = font_weight_of(*v, inherited.font_weight);
-				break;
-			case prop_id::font_style:
-				if (initial) inherited.font_style = "normal";
-				else if (kind == css_value::kind::keyword) inherited.font_style = v->keyword == 1 ? "italic" : "normal";
-				break;
-			case prop_id::text_decoration:
-				if (initial) inherited.text_decoration = "none";
-				else if (kind == css_value::kind::text) inherited.text_decoration = std::string(text);
-				break;
-			case prop_id::line_height:
-				if (initial || (kind == css_value::kind::length && v->length.is_predefined()))
-				{
-					inherited.line_height = line_height_kind::normal;
-				}
-				else if (kind == css_value::kind::length && !v->length.is_calc() && v->length.units() == css_units_none)
-				{
-					inherited.line_height = line_height_kind::number;
-					inherited.line_height_value = v->length.val();
-				}
-				else if (kind == css_value::kind::length)
-				{
-					// A length or percentage is inherited as the pixels it comes to here.
-					auto length = v->length;
-					inherited.line_height = line_height_kind::pixels;
-					inherited.line_height_value = static_cast<float>(m_doc.cvt_units(length, font_size, font_size));
-				}
-				break;
-			case prop_id::text_align:
-				if (initial) inherited.text_align = text_align_left;
-				else inherited.text_align = keyword(inherited.text_align);
-				break;
-			case prop_id::white_space:
-				if (initial) inherited.white_space = white_space_normal;
-				else inherited.white_space = keyword(inherited.white_space);
-				break;
-			case prop_id::visibility:
-				if (initial) inherited.visibility = visibility_visible;
-				else inherited.visibility = keyword(inherited.visibility);
-				break;
-			case prop_id::text_transform:
-				if (initial) inherited.text_transform = text_transform_none;
-				else inherited.text_transform = keyword(inherited.text_transform);
-				break;
-			case prop_id::list_style_type:
-				if (initial) inherited.list_style_type = list_style_type_disc;
-				else inherited.list_style_type = keyword(inherited.list_style_type);
-				break;
-			case prop_id::list_style_position:
-				if (initial) inherited.list_style_position = list_style_position_outside;
-				else inherited.list_style_position = keyword(inherited.list_style_position);
-				break;
-			case prop_id::list_style_image:
-				if (inherit || unset) break;
-				inherited.list_style_image = initial || is_equal(text, "none") ? std::string() : std::string(text);
-				inherited.list_style_image_baseurl = std::string(m_declared.get(prop_id::list_style_image_baseurl));
-				break;
-			case prop_id::cursor:
-				if (initial) inherited.cursor = "auto";
-				else if (kind == css_value::kind::text) inherited.cursor = std::string(text);
-				break;
-			case prop_id::text_indent:
-				if (initial) inherited.text_indent.fromString("0", "0");
-				else if (kind == css_value::kind::length) inherited.text_indent = resolve(v->length);
-				break;
-			case prop_id::border_collapse:
-				if (initial) inherited.border_collapse = border_collapse_separate;
-				else inherited.border_collapse = keyword(inherited.border_collapse);
-				break;
-			case prop_id::caption_side:
-				if (initial) inherited.caption_side = caption_side_top;
-				else inherited.caption_side = keyword(inherited.caption_side);
-				break;
-			case prop_id::potato_border_spacing_x:
-				if (initial) inherited.border_spacing_x.set_value(0, css_units_px);
-				else if (kind == css_value::kind::length) inherited.border_spacing_x = resolve(v->length);
-				break;
-			case prop_id::potato_border_spacing_y:
-				if (initial) inherited.border_spacing_y.set_value(0, css_units_px);
-				else if (kind == css_value::kind::length) inherited.border_spacing_y = resolve(v->length);
-				break;
-
-			// The rest are not inherited.
-			case prop_id::display:
-				display_declared = true;
-				if (inherit && parent)
-				{
-					cs.display = parent->display;
-					cs.grid_container = parent->grid_container;
-					cs.flow_root = parent->flow_root;
-				}
-				else if (kind == css_value::kind::keyword)
-				{
-					switch (v->keyword)
-					{
-					case css_display_grid: cs.display = display_block, cs.grid_container = true; break;
-					case css_display_inline_grid: cs.display = display_inline_block, cs.grid_container = true; break;
-					// A block that contains its floats: Wikipedia's section headings.
-					case css_display_flow_root: cs.display = display_block, cs.flow_root = true; break;
-					// No box of its own: the box tree puts the children's boxes in the parent's place.
-					case css_display_contents: cs.display = display_contents; break;
-					default: cs.display = v->keyword >= 0 ? static_cast<style_display>(v->keyword) : display_inline;
-					}
-				}
-				break;
-			case prop_id::position: own(&computed_style::position, keyword(element_position_static)); break;
-			case prop_id::float_: own(&computed_style::float_side, keyword(float_none)); break;
-			case prop_id::clear: own(&computed_style::clear, keyword(clear_none)); break;
-			case prop_id::overflow: own(&computed_style::overflow, keyword(overflow_visible)); break;
-			case prop_id::box_sizing: own(&computed_style::box_sizing, keyword(box_sizing_content_box)); break;
-			case prop_id::vertical_align: own(&computed_style::vertical_align, keyword(va_baseline)); break;
-			case prop_id::z_index:
-				own(&computed_style::z_index, kind == css_value::kind::number ? static_cast<int>(v->number) : 0);
-				break;
-			case prop_id::width: own_length(cs.width, parent ? parent->width : cs.width); break;
-			case prop_id::height: own_length(cs.height, parent ? parent->height : cs.height); break;
-			case prop_id::min_width: own_length(cs.min_width, parent ? parent->min_width : cs.min_width); break;
-			case prop_id::min_height: own_length(cs.min_height, parent ? parent->min_height : cs.min_height); break;
-			case prop_id::max_width: own_length(cs.max_width, parent ? parent->max_width : cs.max_width); break;
-			case prop_id::max_height: own_length(cs.max_height, parent ? parent->max_height : cs.max_height); break;
-			case prop_id::left: own_length(cs.offsets.left, parent ? parent->offsets.left : cs.offsets.left); break;
-			case prop_id::right: own_length(cs.offsets.right, parent ? parent->offsets.right : cs.offsets.right); break;
-			case prop_id::top: own_length(cs.offsets.top, parent ? parent->offsets.top : cs.offsets.top); break;
-			case prop_id::bottom:
-				own_length(cs.offsets.bottom, parent ? parent->offsets.bottom : cs.offsets.bottom);
-				break;
-			case prop_id::margin_left:
-				own_length(cs.margins.left, parent ? parent->margins.left : cs.margins.left);
-				break;
-			case prop_id::margin_right:
-				own_length(cs.margins.right, parent ? parent->margins.right : cs.margins.right);
-				break;
-			case prop_id::margin_top: own_length(cs.margins.top, parent ? parent->margins.top : cs.margins.top); break;
-			case prop_id::margin_bottom:
-				own_length(cs.margins.bottom, parent ? parent->margins.bottom : cs.margins.bottom);
-				break;
-			case prop_id::padding_left:
-				own_length(cs.padding.left, parent ? parent->padding.left : cs.padding.left);
-				break;
-			case prop_id::padding_right:
-				own_length(cs.padding.right, parent ? parent->padding.right : cs.padding.right);
-				break;
-			case prop_id::padding_top: own_length(cs.padding.top, parent ? parent->padding.top : cs.padding.top); break;
-			case prop_id::padding_bottom:
-				own_length(cs.padding.bottom, parent ? parent->padding.bottom : cs.padding.bottom);
-				break;
-			case prop_id::border_left_width:
-				own_length(cs.borders.left.width, parent ? parent->borders.left.width : cs.borders.left.width);
-				break;
-			case prop_id::border_right_width:
-				own_length(cs.borders.right.width, parent ? parent->borders.right.width : cs.borders.right.width);
-				break;
-			case prop_id::border_top_width:
-				own_length(cs.borders.top.width, parent ? parent->borders.top.width : cs.borders.top.width);
-				break;
-			case prop_id::border_bottom_width:
-				own_length(cs.borders.bottom.width, parent ? parent->borders.bottom.width : cs.borders.bottom.width);
-				break;
-			case prop_id::border_left_style:
-				if (inherit && parent) cs.borders.left.style = parent->borders.left.style;
-				else if (!initial && !unset) cs.borders.left.style = keyword(border_style_none);
-				break;
-			case prop_id::border_right_style:
-				if (inherit && parent) cs.borders.right.style = parent->borders.right.style;
-				else if (!initial && !unset) cs.borders.right.style = keyword(border_style_none);
-				break;
-			case prop_id::border_top_style:
-				if (inherit && parent) cs.borders.top.style = parent->borders.top.style;
-				else if (!initial && !unset) cs.borders.top.style = keyword(border_style_none);
-				break;
-			case prop_id::border_bottom_style:
-				if (inherit && parent) cs.borders.bottom.style = parent->borders.bottom.style;
-				else if (!initial && !unset) cs.borders.bottom.style = keyword(border_style_none);
-				break;
-			case prop_id::border_left_color:
-			case prop_id::border_right_color:
-			case prop_id::border_top_color:
-			case prop_id::border_bottom_color:
-			{
-				const int side = d->id == prop_id::border_left_color    ? 0
-				                 : d->id == prop_id::border_right_color ? 1
-				                 : d->id == prop_id::border_top_color   ? 2
-				                                                        : 3;
-				css_border* const sides[] = {&cs.borders.left, &cs.borders.right, &cs.borders.top, &cs.borders.bottom};
-				// A colour this engine cannot read, like currentColor, is the element's colour.
-				if (inherit && parent)
-				{
-					const css_border* const parent_sides[] = {&parent->borders.left, &parent->borders.right,
-					                                          &parent->borders.top, &parent->borders.bottom};
-					sides[side]->color = parent_sides[side]->color;
-					border_color_set[side] = true;
-				}
-				else if (kind == css_value::kind::color)
-				{
-					sides[side]->color = v->color;
-					border_color_set[side] = true;
-				}
-				break;
-			}
-			case prop_id::border_top_left_radius_x:
-				own_length(cs.borders.radius.top_left_x, cs.borders.radius.top_left_x);
-				break;
-			case prop_id::border_top_left_radius_y:
-				own_length(cs.borders.radius.top_left_y, cs.borders.radius.top_left_y);
-				break;
-			case prop_id::border_top_right_radius_x:
-				own_length(cs.borders.radius.top_right_x, cs.borders.radius.top_right_x);
-				break;
-			case prop_id::border_top_right_radius_y:
-				own_length(cs.borders.radius.top_right_y, cs.borders.radius.top_right_y);
-				break;
-			case prop_id::border_bottom_right_radius_x:
-				own_length(cs.borders.radius.bottom_right_x, cs.borders.radius.bottom_right_x);
-				break;
-			case prop_id::border_bottom_right_radius_y:
-				own_length(cs.borders.radius.bottom_right_y, cs.borders.radius.bottom_right_y);
-				break;
-			case prop_id::border_bottom_left_radius_x:
-				own_length(cs.borders.radius.bottom_left_x, cs.borders.radius.bottom_left_x);
-				break;
-			case prop_id::border_bottom_left_radius_y:
-				own_length(cs.borders.radius.bottom_left_y, cs.borders.radius.bottom_left_y);
-				break;
-			case prop_id::background_color:
-				if (inherit) cs.bg.m_color = parent ? parent->bg.m_color : cs.bg.m_color;
-				else if (kind == css_value::kind::color) cs.bg.m_color = v->color;
-				else if (kind == css_value::kind::keyword) cs.bg.m_color = inherited.color;
-				// A colour the engine cannot name has always been painted black.
-				else if (kind == css_value::kind::text) cs.bg.m_color = web_color();
-				break;
-			case prop_id::background_image:
-				if (inherit) cs.bg.m_image = parent ? parent->bg.m_image : std::string();
-				else if (kind == css_value::kind::text) cs.bg.m_image = css::parse_css_url(std::string(text));
-				break;
-			case prop_id::background_image_baseurl:
-				if (kind == css_value::kind::text) cs.bg.m_baseurl = std::string(text);
-				break;
-			case prop_id::background_position:
-				if (inherit && parent)
-				{
-					cs.bg.m_position.x = parent->bg.m_position.x;
-					cs.bg.m_position.y = parent->bg.m_position.y;
-				}
-				else if (kind == css_value::kind::text)
-				{
-					parse_background_position(std::string(text), cs.bg.m_position);
-					m_doc.cvt_units(cs.bg.m_position.x, font_size);
-					m_doc.cvt_units(cs.bg.m_position.y, font_size);
-				}
-				break;
-			case prop_id::background_size:
-				if (inherit && parent)
-				{
-					cs.bg.m_position.width = parent->bg.m_position.width;
-					cs.bg.m_position.height = parent->bg.m_position.height;
-				}
-				else if (kind == css_value::kind::text)
-				{
-					parse_background_size(std::string(text), cs.bg.m_position);
-					m_doc.cvt_units(cs.bg.m_position.width, font_size);
-					m_doc.cvt_units(cs.bg.m_position.height, font_size);
-				}
-				break;
-			case prop_id::background_repeat:
-				if (inherit && parent) cs.bg.m_repeat = parent->bg.m_repeat;
-				else if (!initial && !unset) cs.bg.m_repeat = keyword(background_repeat_repeat);
-				break;
-			case prop_id::background_attachment:
-				if (inherit && parent) cs.bg.m_attachment = parent->bg.m_attachment;
-				else if (!initial && !unset) cs.bg.m_attachment = keyword(background_attachment_scroll);
-				break;
-			case prop_id::background_clip:
-				if (inherit && parent) cs.bg.m_clip = parent->bg.m_clip;
-				else if (!initial && !unset) cs.bg.m_clip = keyword(background_box_border);
-				break;
-			case prop_id::background_origin:
-				if (inherit && parent) cs.bg.m_origin = parent->bg.m_origin;
-				else if (!initial && !unset) cs.bg.m_origin = keyword(background_box_padding);
-				break;
-			case prop_id::potato_mask: masked = kind == css_value::kind::number && v->number == 1; break;
-			case prop_id::flex_direction: own(&computed_style::flex_direction, keyword(flex_direction_row)); break;
-			case prop_id::flex_wrap: own(&computed_style::flex_wrap, keyword(flex_wrap_nowrap)); break;
-			case prop_id::justify_content:
-				own(&computed_style::justify_content, keyword(flex_justify_content_flex_start));
-				break;
-			case prop_id::align_items: own(&computed_style::align_items, keyword(flex_align_items_stretch)); break;
-			case prop_id::align_self: own(&computed_style::align_self, keyword(flex_align_items_stretch)); break;
-			case prop_id::flex_grow:
-				own(&computed_style::flex_grow, kind == css_value::kind::number ? v->number : 0.0f);
-				break;
-			case prop_id::flex_shrink:
-				own(&computed_style::flex_shrink, kind == css_value::kind::number ? v->number : 1.0f);
-				break;
-			case prop_id::flex_basis: own_length(cs.flex_basis, parent ? parent->flex_basis : cs.flex_basis); break;
-			case prop_id::gap:
-				if (inherit && parent) cs.flex_gap = parent->flex_gap;
-				else if (kind == css_value::kind::length) cs.flex_gap = static_cast<int>(resolve(v->length).val());
-				break;
-			case prop_id::row_gap: own_length(cs.row_gap, parent ? parent->row_gap : cs.row_gap); break;
-			case prop_id::column_gap: own_length(cs.column_gap, parent ? parent->column_gap : cs.column_gap); break;
-			case prop_id::grid_template_columns: own(&computed_style::grid_template_columns, std::string(text)); break;
-			case prop_id::grid_template_rows: own(&computed_style::grid_template_rows, std::string(text)); break;
-			case prop_id::grid_template_areas: own(&computed_style::grid_template_areas, std::string(text)); break;
-			case prop_id::grid_auto_columns: own(&computed_style::grid_auto_columns, std::string(text)); break;
-			case prop_id::grid_auto_rows: own(&computed_style::grid_auto_rows, std::string(text)); break;
-			case prop_id::grid_row_start: own(&computed_style::grid_row_start, std::string(text)); break;
-			case prop_id::grid_row_end: own(&computed_style::grid_row_end, std::string(text)); break;
-			case prop_id::grid_column_start: own(&computed_style::grid_column_start, std::string(text)); break;
-			case prop_id::grid_column_end: own(&computed_style::grid_column_end, std::string(text)); break;
-			case prop_id::content: own(&computed_style::content, std::string(text)); break;
-			default: break;
-			}
+			if (!apply_inherited_property(ctx, d->id, *v, text) && !apply_box_property(ctx, d->id, *v))
+				apply_visual_and_layout_property(ctx, d->id, *v, text);
 		}
 
 		// An unset border colour, or currentColor, is the element's colour; a border styled none or hidden has no

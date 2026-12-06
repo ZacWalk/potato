@@ -3,6 +3,8 @@
 
 #include "pch.h"
 #include "element.h"
+
+#include <algorithm>
 #include "layout_box.h"
 #include "document.h"
 
@@ -260,9 +262,9 @@ namespace webvis
 		}
 		if (probe_count > 1)
 		{
-			std::sort(candidates.begin(), candidates.end(),
-			          [](const css_selector* a, const css_selector* b) { return a->m_rank < b->m_rank; });
-			candidates.erase(std::unique(candidates.begin(), candidates.end()), candidates.end());
+			std::ranges::sort(candidates,
+			                  [](const css_selector* a, const css_selector* b) { return a->m_rank < b->m_rank; });
+			candidates.erase(std::ranges::unique(candidates).begin(), candidates.end());
 		}
 
 		for (const auto* sel : candidates)
@@ -553,7 +555,7 @@ namespace webvis
 				{
 					return select_no_match;
 				}
-				if (attr_value.find(sa.val) == std::string_view::npos)
+				if (!attr_value.contains(sa.val))
 				{
 					return select_no_match;
 				}
@@ -719,8 +721,7 @@ namespace webvis
 						}
 						break;
 					default:
-						if (std::find(m_pseudo_classes.begin(), m_pseudo_classes.end(), sa.val) ==
-						    m_pseudo_classes.end())
+						if (std::ranges::find(m_pseudo_classes, sa.val) == m_pseudo_classes.end())
 						{
 							return select_no_match;
 						}
@@ -822,9 +823,8 @@ namespace webvis
 
 			if (!bgcolor.empty())
 			{
-				if ((bgcolor.size() == 3 || bgcolor.size() == 6) &&
-				    std::all_of(bgcolor.begin(), bgcolor.end(),
-				                [](const char c) { return std::isxdigit(static_cast<unsigned char>(c)) != 0; }))
+				if ((bgcolor.size() == 3 || bgcolor.size() == 6) && std::ranges::all_of(bgcolor, [](const char c)
+				{ return std::isxdigit(static_cast<unsigned char>(c)) != 0; }))
 				{
 					bgcolor.insert(0, "#");
 				}
@@ -1192,7 +1192,7 @@ namespace webvis
 		bool ret = false;
 		if (add)
 		{
-			if (std::find(m_pseudo_classes.begin(), m_pseudo_classes.end(), pclass) == m_pseudo_classes.end())
+			if (std::ranges::find(m_pseudo_classes, pclass) == m_pseudo_classes.end())
 			{
 				m_pseudo_classes.push_back(pclass);
 				ret = true;
@@ -1200,7 +1200,7 @@ namespace webvis
 		}
 		else
 		{
-			const auto pi = std::find(m_pseudo_classes.begin(), m_pseudo_classes.end(), pclass);
+			const auto pi = std::ranges::find(m_pseudo_classes, pclass);
 			if (pi != m_pseudo_classes.end())
 			{
 				m_pseudo_classes.erase(pi);

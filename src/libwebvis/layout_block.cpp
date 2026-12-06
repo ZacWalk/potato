@@ -2,6 +2,8 @@
 // context (block and inline-level children placed in turn, margins collapsed, floats beside line boxes, clearance),
 // replaced boxes, list markers and absolutely positioned and fixed boxes.
 
+#include <algorithm>
+
 #include "pch.h"
 #include "layout_box.h"
 #include "element.h"
@@ -972,14 +974,14 @@ namespace webvis
 			{
 				if (el->pos.top() >= top)
 				{
-					if (find(points.begin(), points.end(), el->pos.top()) == points.end())
+					if (std::ranges::find(points, el->pos.top()) == points.end())
 					{
 						points.push_back(el->pos.top());
 					}
 				}
 				if (el->pos.bottom() >= top)
 				{
-					if (find(points.begin(), points.end(), el->pos.bottom()) == points.end())
+					if (std::ranges::find(points, el->pos.bottom()) == points.end())
 					{
 						points.push_back(el->pos.bottom());
 					}
@@ -990,14 +992,14 @@ namespace webvis
 			{
 				if (el->pos.top() >= top)
 				{
-					if (find(points.begin(), points.end(), el->pos.top()) == points.end())
+					if (std::ranges::find(points, el->pos.top()) == points.end())
 					{
 						points.push_back(el->pos.top());
 					}
 				}
 				if (el->pos.bottom() >= top)
 				{
-					if (find(points.begin(), points.end(), el->pos.bottom()) == points.end())
+					if (std::ranges::find(points, el->pos.bottom()) == points.end())
 					{
 						points.push_back(el->pos.bottom());
 					}
@@ -1006,7 +1008,7 @@ namespace webvis
 
 			if (!points.empty())
 			{
-				sort(points.begin(), points.end(), std::less<int>());
+				std::ranges::sort(points, std::less<int>());
 				new_top = points.back();
 
 				for (auto i = points.begin(); i != points.end(); ++i)
@@ -1811,7 +1813,7 @@ namespace webvis
 
 		if (!m_positioned.empty())
 		{
-			std::stable_sort(m_positioned.begin(), m_positioned.end(), element_zindex_sort());
+			std::ranges::stable_sort(m_positioned, element_zindex_sort());
 		}
 	}
 

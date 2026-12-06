@@ -2,6 +2,8 @@
 // at-rule handling, stylesheet loading, and rendering of text, borders,
 // backgrounds, and images through webvis::device_context.
 
+#include <algorithm>
+
 #include "pch.h"
 #include "document.h"
 
@@ -55,8 +57,7 @@ namespace webvis
 
 	declaration* style::find(const prop_id id)
 	{
-		const auto it = std::lower_bound(m_props.begin(), m_props.end(), id,
-		                                 [](const declaration& e, const prop_id v) { return e.id < v; });
+		const auto it = std::ranges::lower_bound(m_props, id, {}, &declaration::id);
 		return it != m_props.end() && it->id == id ? &*it : nullptr;
 	}
 
@@ -70,7 +71,7 @@ namespace webvis
 		using kind = css_value::kind;
 		css_value value;
 		const auto text = trimmed(std::string(declared));
-		if (text.find("var(") != std::string::npos)
+		if (text.contains("var("))
 		{
 			value.type = kind::variable;
 			return value;
@@ -260,7 +261,7 @@ namespace webvis
 	                                      const std::function<std::string(const std::string&)>& resolve)
 	{
 		// The overwhelming majority of values hold no var(), so stop here.
-		if (value.find("var(") == std::string_view::npos) return std::string(value);
+		if (!value.contains("var(")) return std::string(value);
 
 		std::string result(value);
 
@@ -319,8 +320,7 @@ namespace webvis
 	{
 		for (const auto& d : rules.declarations())
 		{
-			const auto it = std::lower_bound(m_values.begin(), m_values.end(), d.id,
-			                                 [](const declaration* e, const prop_id id) { return e->id < id; });
+			const auto it = std::ranges::lower_bound(m_values, d.id, {}, &declaration::id);
 			if (it != m_values.end() && (*it)->id == d.id)
 			{
 				if (!(*it)->important || d.important) *it = &d;
@@ -338,8 +338,7 @@ namespace webvis
 
 	const declaration* declared_values::find(const prop_id id) const
 	{
-		const auto it = std::lower_bound(m_values.begin(), m_values.end(), id,
-		                                 [](const declaration* e, const prop_id v) { return e->id < v; });
+		const auto it = std::ranges::lower_bound(m_values, id, {}, &declaration::id);
 		return it != m_values.end() && (*it)->id == id ? *it : nullptr;
 	}
 
@@ -625,7 +624,7 @@ namespace webvis
 		// element keeps a note that it has one and paints no background, rather than a solid block of colour.
 		else if (name == "mask-image" || name == "-webkit-mask-image" || name == "mask" || name == "-webkit-mask")
 		{
-			const bool masked = val.find("url(") != std::string::npos || val.find("gradient(") != std::string::npos;
+			const bool masked = val.contains("url(") || val.contains("gradient(");
 			add_parsed_property(prop_id::potato_mask, masked ? "1" : "0", important);
 		}
 		// Parse margin and padding shorthand properties
@@ -915,7 +914,7 @@ namespace webvis
 			{
 				add_parsed_property("background-color", tok, important);
 			}
-			else if (tok.substr(0, 3) == "url")
+			else if (tok.starts_with("url"))
 			{
 				add_parsed_property("background-image", tok, important);
 				if (!baseurl.empty())
@@ -1130,8 +1129,7 @@ namespace webvis
 			return;
 		}
 
-		const auto it = std::lower_bound(m_props.begin(), m_props.end(), id,
-		                                 [](const declaration& e, const prop_id v) { return e.id < v; });
+		const auto it = std::ranges::lower_bound(m_props, id, {}, &declaration::id);
 
 		if (it != m_props.end() && it->id == id)
 		{
@@ -1150,8 +1148,7 @@ namespace webvis
 	void style::remove_property(const std::string& name, const bool important)
 	{
 		const auto id = prop_from_name(name);
-		const auto it = std::lower_bound(m_props.begin(), m_props.end(), id,
-		                                 [](const declaration& e, const prop_id v) { return e.id < v; });
+		const auto it = std::ranges::lower_bound(m_props, id, {}, &declaration::id);
 
 		if (it != m_props.end() && it->id == id && (!it->important || important))
 		{
@@ -1682,226 +1679,190 @@ namespace webvis
 		b = safe_stoi(s.substr(n + 1));
 	}
 
+	static bool parse_selector_list_arg(const std::string& param,
+	                                    std::vector<std::shared_ptr<css_element_selector>>& out)
+	{
+		std::vector<std::shared_ptr<css_element_selector>> list;
+		int depth = 0;
+		size_t from = 0;
+		for (size_t at = 0; at <= param.size(); ++at)
+		{
+			const char c = at < param.size() ? param[at] : ',';
+			if (c == '(' || c == '[') ++depth;
+			else if (c == ')' || c == ']') --depth;
+			else if (depth == 0 && c == ',')
+			{
+				auto part = param.substr(from, at - from);
+				trim(part);
+				from = at + 1;
+				if (part.empty()) continue;
+
+				// A combinator inside brackets or parentheses is not one.
+				int inner = 0;
+				for (const char p : part)
+				{
+					if (p == '(' || p == '[') ++inner;
+					else if (p == ')' || p == ']') --inner;
+					else if (inner == 0 && (p == ' ' || p == '>' || p == '+' || p == '~')) return false;
+				}
+				auto compound = std::make_shared<css_element_selector>();
+				compound->parse(part);
+				list.push_back(std::move(compound));
+			}
+		}
+		out = std::move(list);
+		return true;
+	}
+
+	static std::string::size_type parse_pseudo_selector(const std::string& text, const std::string::size_type el_end,
+	                                                    std::vector<css_attribute_selector>& attrs)
+	{
+		css_attribute_selector attribute;
+		if (el_end + 1 < text.size() && text[el_end + 1] == ':')
+		{
+			const auto pos = text.find_first_of(".#[:", el_end + 2);
+			attribute.val = trim_lower(text.substr(el_end + 2, pos - el_end - 2));
+			attribute.condition = select_pseudo_element;
+			attribute.attribute = "pseudo-el";
+			attrs.push_back(std::move(attribute));
+			return pos;
+		}
+
+		auto pos = text.find_first_of(".#[:(", el_end + 1);
+		if (pos != std::string::npos && text.at(pos) == '(')
+		{
+			pos = find_close_bracket(text, pos);
+			if (pos != std::string::npos) pos++;
+		}
+		attribute.val = pos != std::string::npos ? trim_lower(text.substr(el_end + 1, pos - el_end - 1))
+		                                         : trim_lower(text.substr(el_end + 1));
+
+		if (attribute.val == "after" || attribute.val == "before")
+		{
+			attribute.condition = select_pseudo_element;
+		}
+		else
+		{
+			attribute.condition = select_pseudo_class;
+			// Read the name and argument now rather than each time an element is matched.
+			const auto open = attribute.val.find('(');
+			const auto close = open == std::string::npos ? std::string::npos : find_close_bracket(attribute.val, open);
+			auto name = open == std::string::npos ? attribute.val : attribute.val.substr(0, open);
+			trim(name);
+			const auto param = open != std::string::npos && close != std::string::npos
+			                       ? attribute.val.substr(open + 1, close - open - 1)
+			                       : std::string();
+			attribute.pseudo = value_index(name, pseudo_class_strings, -1);
+			switch (attribute.pseudo)
+			{
+			case pseudo_class_nth_child:
+			case pseudo_class_nth_of_type:
+			case pseudo_class_nth_last_child:
+			case pseudo_class_nth_last_of_type: css_element_selector::parse_nth(param, attribute.nth_a, attribute.nth_b); break;
+			case pseudo_class_not:
+				attribute.negated = std::make_shared<css_element_selector>();
+				attribute.negated->parse(param);
+				break;
+			case pseudo_class_is:
+			case pseudo_class_where: (void)parse_selector_list_arg(param, attribute.any_of); break;
+			default: break;
+			}
+		}
+
+		attribute.attribute = "pseudo";
+		attrs.push_back(std::move(attribute));
+		return pos;
+	}
+
+	static std::string::size_type parse_attribute_selector(const std::string& text, const std::string::size_type el_end,
+	                                                       std::vector<css_attribute_selector>& attrs)
+	{
+		css_attribute_selector attribute;
+		auto pos = text.find_first_of("]~=|$*^", el_end + 1);
+		attribute.attribute = trim_lower(text.substr(el_end + 1, pos - el_end - 1));
+
+		if (pos == std::string::npos)
+		{
+			attribute.condition = select_exists;
+			attrs.push_back(std::move(attribute));
+			return pos;
+		}
+
+		if (text[pos] == ']') attribute.condition = select_exists;
+		else if (text[pos] == '=') { attribute.condition = select_equal; pos++; }
+		else if (text.substr(pos, 2) == "~=") { attribute.condition = select_contain_word; pos += 2; }
+		else if (text.substr(pos, 2) == "|=") { attribute.condition = select_dash_match; pos += 2; }
+		else if (text.substr(pos, 2) == "^=") { attribute.condition = select_start_str; pos += 2; }
+		else if (text.substr(pos, 2) == "$=") { attribute.condition = select_end_str; pos += 2; }
+		else if (text.substr(pos, 2) == "*=") { attribute.condition = select_contain_str; pos += 2; }
+		else { attribute.condition = select_exists; pos += 1; }
+
+		pos = text.find_first_not_of(" \t", pos);
+		if (pos != std::string::npos)
+		{
+			if (text[pos] == '"' || text[pos] == '\'')
+			{
+				// Either quote; "mw:File/Thumb" and 'mw:File/Thumb' are the same value.
+				const auto quote = text[pos];
+				const auto pos2 = text.find_first_of(quote, pos + 1);
+				attribute.val = text.substr(pos + 1, pos2 == std::string::npos ? pos2 : pos2 - pos - 1);
+				pos = pos2 == std::string::npos ? pos2 : text.find(']', pos2 + 1);
+				if (pos != std::string::npos) pos++;
+			}
+			else if (text[pos] == ']')
+			{
+				pos++;
+			}
+			else
+			{
+				const auto pos2 = text.find_first_of(']', pos + 1);
+				attribute.val = text.substr(pos, pos2 == std::string::npos ? pos2 : pos2 - pos);
+				// A trailing " i" asks for a case-insensitive match, which every match here is.
+				if (attribute.val.size() > 2 && attribute.val.ends_with(" i"))
+					attribute.val.resize(attribute.val.size() - 2);
+				trim(attribute.val);
+				pos = pos2 == std::string::npos ? pos2 : pos2 + 1;
+			}
+		}
+
+		attrs.push_back(std::move(attribute));
+		return pos;
+	}
+
 	void css_element_selector::parse(const std::string& text)
 	{
 		auto el_end = text.find_first_of(".#[:");
-
 		m_tag = trim_lower(text.substr(0, el_end));
 
 		while (el_end != std::string::npos)
 		{
 			if (text[el_end] == '.')
 			{
+				const auto pos = text.find_first_of(".#[:", el_end + 1);
 				css_attribute_selector attribute;
-
-				auto pos = text.find_first_of(".#[:", el_end + 1);
 				attribute.val = text.substr(el_end + 1, pos - el_end - 1);
 				attribute.condition = select_equal;
 				attribute.attribute = "class";
-				m_attrs.push_back(attribute);
+				m_attrs.push_back(std::move(attribute));
 				el_end = pos;
 			}
 			else if (text[el_end] == ':')
 			{
-				css_attribute_selector attribute;
-
-				if (text[el_end + 1] == ':')
-				{
-					auto pos = text.find_first_of(".#[:", el_end + 2);
-					attribute.val = trim_lower(text.substr(el_end + 2, pos - el_end - 2));
-					attribute.condition = select_pseudo_element;
-					attribute.attribute = "pseudo-el";
-					m_attrs.push_back(attribute);
-					el_end = pos;
-				}
-				else
-				{
-					auto pos = text.find_first_of(".#[:(", el_end + 1);
-					if (pos != std::string::npos && text.at(pos) == '(')
-					{
-						pos = find_close_bracket(text, pos);
-						if (pos != std::string::npos)
-						{
-							pos++;
-						}
-					}
-					if (pos != std::string::npos)
-					{
-						attribute.val = trim_lower(text.substr(el_end + 1, pos - el_end - 1));
-					}
-					else
-					{
-						attribute.val = trim_lower(text.substr(el_end + 1));
-					}
-
-					if (attribute.val == "after" || attribute.val == "before")
-					{
-						attribute.condition = select_pseudo_element;
-					}
-					else
-					{
-						attribute.condition = select_pseudo_class;
-
-						// Read the name and argument now rather than each time an element is matched.
-						const auto open = attribute.val.find('(');
-						const auto close = open == std::string::npos ? std::string::npos
-						                                             : find_close_bracket(attribute.val, open);
-						auto name = open == std::string::npos ? attribute.val : attribute.val.substr(0, open);
-						trim(name);
-						const auto param = open != std::string::npos && close != std::string::npos
-						                       ? attribute.val.substr(open + 1, close - open - 1)
-						                       : std::string();
-						attribute.pseudo = value_index(name, pseudo_class_strings, -1);
-						switch (attribute.pseudo)
-						{
-						case pseudo_class_nth_child:
-						case pseudo_class_nth_of_type:
-						case pseudo_class_nth_last_child:
-						case pseudo_class_nth_last_of_type: parse_nth(param, attribute.nth_a, attribute.nth_b); break;
-						case pseudo_class_not:
-							attribute.negated = std::make_shared<css_element_selector>();
-							attribute.negated->parse(param);
-							break;
-						case pseudo_class_is:
-						case pseudo_class_where:
-						{
-							bool complex = false;
-							std::vector<std::shared_ptr<css_element_selector>> list;
-							int depth = 0;
-							size_t from = 0;
-							for (size_t at = 0; at <= param.size(); ++at)
-							{
-								const char c = at < param.size() ? param[at] : ',';
-								if (c == '(' || c == '[') ++depth;
-								else if (c == ')' || c == ']') --depth;
-								else if (depth == 0 && c == ',')
-								{
-									auto part = param.substr(from, at - from);
-									trim(part);
-									from = at + 1;
-									if (part.empty()) continue;
-									if (part.find_first_of(" >+~") != std::string::npos)
-									{
-										// A combinator inside brackets or parentheses is not one.
-										int inner = 0;
-										for (const char p : part)
-										{
-											if (p == '(' || p == '[') ++inner;
-											else if (p == ')' || p == ']') --inner;
-											else if (inner == 0 && (p == ' ' || p == '>' || p == '+' || p == '~'))
-												complex = true;
-										}
-									}
-									auto compound = std::make_shared<css_element_selector>();
-									compound->parse(part);
-									list.push_back(std::move(compound));
-								}
-							}
-							if (!complex) attribute.any_of = std::move(list);
-						}
-						break;
-						default: break;
-						}
-					}
-					attribute.attribute = "pseudo";
-					m_attrs.push_back(attribute);
-					el_end = pos;
-				}
+				el_end = parse_pseudo_selector(text, el_end, m_attrs);
 			}
 			else if (text[el_end] == '#')
 			{
+				const auto pos = text.find_first_of(".#[:", el_end + 1);
 				css_attribute_selector attribute;
-
-				auto pos = text.find_first_of(".#[:", el_end + 1);
 				attribute.val = text.substr(el_end + 1, pos - el_end - 1);
 				attribute.condition = select_equal;
 				attribute.attribute = "id";
-				m_attrs.push_back(attribute);
+				m_attrs.push_back(std::move(attribute));
 				el_end = pos;
 			}
 			else if (text[el_end] == '[')
 			{
-				css_attribute_selector attribute;
-
-				auto pos = text.find_first_of("]~=|$*^", el_end + 1);
-				std::string attr = trim_lower(text.substr(el_end + 1, pos - el_end - 1));
-
-				if (pos != std::string::npos)
-				{
-					if (text[pos] == ']')
-					{
-						attribute.condition = select_exists;
-					}
-					else if (text[pos] == '=')
-					{
-						attribute.condition = select_equal;
-						pos++;
-					}
-					else if (text.substr(pos, 2) == "~=")
-					{
-						attribute.condition = select_contain_word;
-						pos += 2;
-					}
-					else if (text.substr(pos, 2) == "|=")
-					{
-						attribute.condition = select_dash_match;
-						pos += 2;
-					}
-					else if (text.substr(pos, 2) == "^=")
-					{
-						attribute.condition = select_start_str;
-						pos += 2;
-					}
-					else if (text.substr(pos, 2) == "$=")
-					{
-						attribute.condition = select_end_str;
-						pos += 2;
-					}
-					else if (text.substr(pos, 2) == "*=")
-					{
-						attribute.condition = select_contain_str;
-						pos += 2;
-					}
-					else
-					{
-						attribute.condition = select_exists;
-						pos += 1;
-					}
-					pos = text.find_first_not_of(" \t", pos);
-					if (pos != std::string::npos)
-					{
-						if (text[pos] == '"' || text[pos] == '\'')
-						{
-							// Either quote; "mw:File/Thumb" and 'mw:File/Thumb' are the same value.
-							const auto quote = text[pos];
-							auto pos2 = text.find_first_of(quote, pos + 1);
-							attribute.val = text.substr(pos + 1, pos2 == std::string::npos ? pos2 : pos2 - pos - 1);
-							pos = pos2 == std::string::npos ? pos2 : text.find(']', pos2 + 1);
-							if (pos != std::string::npos) pos++;
-						}
-						else if (text[pos] == ']')
-						{
-							pos++;
-						}
-						else
-						{
-							auto pos2 = text.find_first_of(']', pos + 1);
-							attribute.val = text.substr(pos, pos2 == std::string::npos ? pos2 : pos2 - pos);
-							// A trailing " i" asks for a case-insensitive match, which every match here is.
-							if (attribute.val.size() > 2 && attribute.val.ends_with(" i"))
-								attribute.val.resize(attribute.val.size() - 2);
-							trim(attribute.val);
-							pos = pos2 == std::string::npos ? pos2 : pos2 + 1;
-						}
-					}
-				}
-				else
-				{
-					attribute.condition = select_exists;
-				}
-				attribute.attribute = attr;
-				m_attrs.push_back(attribute);
-				el_end = pos;
+				el_end = parse_attribute_selector(text, el_end, m_attrs);
 			}
 			else
 			{
@@ -2171,7 +2132,7 @@ namespace webvis
 
 	void css::sort_selectors()
 	{
-		sort(m_selectors.begin(), m_selectors.end(), std::less<std::shared_ptr<css_selector>>());
+		std::ranges::sort(m_selectors, std::less<std::shared_ptr<css_selector>>());
 		rebuild_buckets();
 	}
 
@@ -2358,7 +2319,7 @@ namespace webvis
 	void css::parse_atrule(const std::string& text, const std::string& baseurl, document& doc,
 	                       std::shared_ptr<media_query_list>& media)
 	{
-		if (text.substr(0, 7) == "@import")
+		if (text.starts_with("@import"))
 		{
 			constexpr int sPos = 7;
 			std::string iStr = text.substr(sPos);
@@ -2410,7 +2371,7 @@ namespace webvis
 				}*/
 			}
 		}
-		else if (text.substr(0, 6) == "@media")
+		else if (text.starts_with("@media"))
 		{
 			const auto b1 = text.find_first_of('{');
 			const auto b2 = text.find_last_of('}');
@@ -2435,7 +2396,7 @@ namespace webvis
 				parse_stylesheet(media_style, baseurl, doc, new_media);
 			}
 		}
-		else if (text.substr(0, 9) == "@supports")
+		else if (text.starts_with("@supports"))
 		{
 			// Only the rules of a condition this engine meets apply: Wikipedia's icons are masks where masks are
 			// supported and background images where they are not.

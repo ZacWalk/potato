@@ -4,20 +4,20 @@ project(potato LANGUAGES CXX VERSION 1.0.0)
 
 # libdesktop, which the browser runs on, has a Windows backend, built with MSVC against the Windows SDK, and a Linux
 # one. libwebvis needs neither and builds wherever there is a C++20 compiler.
-if(WIN32 OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
+if(WIN32 OR CMAKE_SYSTEM_NAME STREQUAL "Linux" OR APPLE)
     set(potato_desktop_system ON)
 else()
     set(potato_desktop_system OFF)
 endif()
-option(POTATO_BUILD_APP "Build the desktop browser (requires libdesktop, on Windows or Linux)" ${potato_desktop_system})
+option(POTATO_BUILD_APP "Build the desktop browser (requires libdesktop, on Windows, Linux, or macOS)" ${potato_desktop_system})
 if(POTATO_BUILD_APP AND WIN32 AND NOT MSVC)
     message(FATAL_ERROR "On Windows the browser builds with MSVC and the Windows SDK.")
 elseif(POTATO_BUILD_APP AND NOT potato_desktop_system)
-    message(FATAL_ERROR "The browser builds on Windows and Linux, the systems libdesktop has backends for; "
+    message(FATAL_ERROR "The browser builds on Windows, Linux, and macOS; "
                         "POTATO_BUILD_APP=OFF builds libwebvis alone.")
 endif()
 
-set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
@@ -29,7 +29,13 @@ if(MSVC)
     # Both configurations carry debug information; Release keeps the optimisation
     # settings the performance notes in AGENTS.md were measured against.
     set(CMAKE_CXX_FLAGS_DEBUG "/Od /Zi /RTC1 /D_DEBUG")
-    set(CMAKE_CXX_FLAGS_RELEASE "/Ox /Oi /Ot /Oy /GT /GF /Gy /fp:fast /Zi /DNDEBUG")
+    set(CMAKE_CXX_FLAGS_RELEASE "/O2 /Ob2 /Oi /Ot /Oy /GT /GF /Gy /fp:fast /Zi /DNDEBUG")
+    foreach(_lang IN ITEMS C CXX)
+        if(DEFINED CMAKE_${_lang}_FLAGS_RELWITHDEBINFO)
+            string(REGEX REPLACE "(^| )/Ob1( |$)" "\\1/Ob2\\2"
+                CMAKE_${_lang}_FLAGS_RELWITHDEBINFO "${CMAKE_${_lang}_FLAGS_RELWITHDEBINFO}")
+        endif()
+    endforeach()
 else()
     # Debug checks what MSVC's debug library checks, an index past the end among them, in libdesktop too.
     add_compile_definitions($<$<CONFIG:Debug>:_GLIBCXX_ASSERTIONS>)
@@ -40,7 +46,7 @@ endif()
 # browser needs it: libwebvis alone fetches nothing.
 if(POTATO_BUILD_APP)
     option(DD_SIBLINGS "Build a dependency from the sibling checkout its declaration names, where one exists" ON)
-    include("${CMAKE_CURRENT_SOURCE_DIR}/.dd/dependencies.cmake")
+    include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/dependencies.cmake")
     dd_dependency_arguments("${CMAKE_CURRENT_SOURCE_DIR}/cmake/dd-dependencies.json" libdesktop acquisition)
     FetchContent_Declare(libdesktop ${acquisition})
     FetchContent_MakeAvailable(libdesktop)
@@ -89,7 +95,7 @@ add_library(webvis::webvis ALIAS webvis)
 
 target_include_directories(webvis PUBLIC src/libwebvis)
 if(MSVC)
-    target_compile_options(webvis PRIVATE /W4 /sdl /MP)
+    target_compile_options(webvis PRIVATE /W4 /sdl /MP /EHsc)
 else()
     target_compile_options(webvis PRIVATE -Wall -Wextra)
 endif()
@@ -125,7 +131,7 @@ target_link_libraries(potato PRIVATE webvis::webvis libdesktop::ui)
 if(MSVC)
     target_compile_definitions(potato PRIVATE _WINSOCK_DEPRECATED_NO_WARNINGS)
 
-    target_compile_options(potato PRIVATE /W4 /sdl /MP)
+    target_compile_options(potato PRIVATE /W4 /sdl /MP /EHsc)
 
     target_link_options(potato PRIVATE
         /DEBUG
@@ -151,12 +157,12 @@ include(CTest)
 if(BUILD_TESTING)
     add_executable(webvis_portable_tests tests/portable.cpp)
     target_link_libraries(webvis_portable_tests PRIVATE webvis::webvis)
-    target_compile_options(webvis_portable_tests PRIVATE "$<IF:$<CXX_COMPILER_ID:MSVC>,/W4,-Wall;-Wextra>")
+    target_compile_options(webvis_portable_tests PRIVATE "$<IF:$<CXX_COMPILER_ID:MSVC>,/W4;/EHsc,-Wall;-Wextra>")
     add_test(NAME webvis_portable COMMAND webvis_portable_tests)
     set_tests_properties(webvis_portable PROPERTIES TIMEOUT 30 LABELS "potato;webvis;headless")
     if(POTATO_BUILD_APP)
     add_executable(potato_tests tests/smoke.cpp)
-    target_compile_options(potato_tests PRIVATE "$<IF:$<CXX_COMPILER_ID:MSVC>,/W4,-Wall;-Wextra>")
+    target_compile_options(potato_tests PRIVATE "$<IF:$<CXX_COMPILER_ID:MSVC>,/W4;/EHsc,-Wall;-Wextra>")
     add_test(NAME potato_unit COMMAND potato_tests)
     set_tests_properties(potato_unit PROPERTIES TIMEOUT 30 LABELS "potato;headless")
 
@@ -178,5 +184,15 @@ if(BUILD_TESTING)
     # An agent's session, as libdesktop's agent mode serves one: the window out of sight, its controls, commands and
     # a screenshot.
     libdesktop_add_agent_test(potato LABELS "potato;headless")
+    find_package(Python3 3.9 QUIET COMPONENTS Interpreter)
+    if(Python3_Interpreter_FOUND)
+        add_test(NAME potato-mcp
+            COMMAND "${Python3_EXECUTABLE}" "${PROJECT_SOURCE_DIR}/tools/test_mcp_session.py"
+                    "${libdesktop_SOURCE_DIR}/tools" "$<TARGET_FILE:potato>")
+        set_tests_properties(potato-mcp PROPERTIES LABELS "potato;headless" TIMEOUT 120)
+        if(NOT WIN32)
+            set_tests_properties(potato-mcp PROPERTIES ENVIRONMENT "SDL_VIDEODRIVER=offscreen")
+        endif()
+    endif()
     endif()
 endif()

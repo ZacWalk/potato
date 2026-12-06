@@ -2,12 +2,13 @@ include_guard(GLOBAL)
 # Every project in one build that vendors dd includes its own copy of this file, and CMake's functions are global, so
 # the copy included last would replace the others' definitions. The newest copy is kept instead, whichever order the
 # projects are added in: a copy returns at once where one of its level or a later one has already defined the
-# functions. The level rises when what these functions accept changes; level 2 brought sibling checkouts.
+# functions. The level rises when what these functions accept changes; level 2 brought sibling checkouts, level 3
+# guards already-populated FetchContent dependencies and toolchain-specific ExternalProject arguments.
 get_property(dd_defined_level GLOBAL PROPERTY DD_DEPENDENCIES_LEVEL)
-if(dd_defined_level AND dd_defined_level GREATER_EQUAL 2)
+if(dd_defined_level AND dd_defined_level GREATER_EQUAL 3)
     return()
 endif()
-set_property(GLOBAL PROPERTY DD_DEPENDENCIES_LEVEL 2)
+set_property(GLOBAL PROPERTY DD_DEPENDENCIES_LEVEL 3)
 if(NOT CMAKE_SCRIPT_MODE_FILE)
     include(FetchContent)
     include(ExternalProject)
@@ -178,11 +179,28 @@ function(dd_load_dependencies manifest)
         endif()
         set(external_arguments
             CMAKE_ARGS "-DCMAKE_INSTALL_PREFIX:PATH=<INSTALL_DIR>"
-                "-DCMAKE_BUILD_TYPE:STRING=${CMAKE_BUILD_TYPE}"
                 "-DCMAKE_C_COMPILER:FILEPATH=${CMAKE_C_COMPILER}"
                 "-DCMAKE_CXX_COMPILER:FILEPATH=${CMAKE_CXX_COMPILER}"
-                "-DCMAKE_CXX_STANDARD:STRING=20"
-                "-DCMAKE_MSVC_RUNTIME_LIBRARY:STRING=${CMAKE_MSVC_RUNTIME_LIBRARY}")
+                "-DCMAKE_CXX_STANDARD:STRING=23")
+        if(CMAKE_BUILD_TYPE)
+            list(APPEND external_arguments "-DCMAKE_BUILD_TYPE:STRING=${CMAKE_BUILD_TYPE}")
+        endif()
+        if(MSVC AND CMAKE_MSVC_RUNTIME_LIBRARY)
+            list(APPEND external_arguments "-DCMAKE_MSVC_RUNTIME_LIBRARY:STRING=${CMAKE_MSVC_RUNTIME_LIBRARY}")
+        endif()
+        if(method STREQUAL "fetchcontent")
+            # A parent project in the same build may already have populated this FetchContent dependency (for example
+            # via a sibling or its own pin). Reuse that population without creating unused cache folders or checking a
+            # non-existent archive directory for this manifest's pin.
+            string(TOLOWER "${content_name}" lower_content_name)
+            FetchContent_GetProperties(${content_name})
+            if(${lower_content_name}_POPULATED)
+                message(STATUS "dd: ${name} already populated at ${${lower_content_name}_SOURCE_DIR}; reusing enclosing build's dependency")
+                set(${content_name}_SOURCE_DIR "${${lower_content_name}_SOURCE_DIR}" PARENT_SCOPE)
+                set(${content_name}_BINARY_DIR "${${lower_content_name}_BINARY_DIR}" PARENT_SCOPE)
+                continue()
+            endif()
+        endif()
         if(first_argument STREQUAL "SOURCE_DIR")
             # A sibling checkout is the developer's own tree: built where it lies, local edits included, and never
             # held to the pin or fingerprinted, since it is not dd's to protect.

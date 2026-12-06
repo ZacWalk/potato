@@ -2,7 +2,7 @@
 
 [![Build](https://github.com/ZacWalk/potato/actions/workflows/build.yml/badge.svg)](https://github.com/ZacWalk/potato/actions/workflows/build.yml)
 
-A web browser written from scratch in C++20 for Windows and Linux: HTML and some CSS, no JavaScript. Written to
+A web browser written from scratch in C++23 for Windows, Linux and macOS: HTML and some CSS, no JavaScript. Written to
 learn CSS by implementing it — probably the worst web browser in the world — it is kept working well enough to
 display Wikipedia.
 
@@ -22,10 +22,13 @@ A reusable engine and the browser that drives it, with no third-party HTML or CS
 - **`src/potato`** — the browser: the window, history, painting through libdesktop's renderer and loading through
   its asynchronous HTTP services, under the title bar Diffractor and ImageWalker share, with the symbols of the
   Fluent UI System Icons it embeds (MIT, from [Microsoft](https://github.com/microsoft/fluentui-system-icons)).
+- **MCP** — `-mcp` opens a headless browser session that can navigate, read page text and headings, and follow
+  links. Opening web URLs requires the network permission ([MCP setup and tools](docs/mcp.md)).
 
 ## Menu and keys
 
-`...` at the end of the title bar, or `Alt+F`, drops down the main menu, laid out as Chrome's:
+`...` at the end of the title bar, or `Alt+F` on Windows and Linux, drops down the main menu. On macOS,
+use the system menu bar. The menu is laid out like Chrome's:
 
 - **Open file...** (`Ctrl+O`) — a page on disk
 - **History** — Back and Forward, then the pages visited, latest first, by their titles
@@ -45,7 +48,7 @@ case of A to Z. Full screen hides the title bar until `F11` brings it back.
 
 | Key | |
 |---|---|
-| `Alt+F` | The main menu |
+| `Alt+F` | The main menu (Windows and Linux) |
 | `Ctrl+O` | Open a page on disk |
 | `Ctrl+L`, `Alt+D`, `F6` | Go to the address bar |
 | `Alt+Left`, `Alt+Right` | Back, forward |
@@ -93,32 +96,32 @@ load in full.
 
 ## Building
 
-On Windows, Visual Studio with the Desktop C++ workload; the vendored [dd](https://github.com/ZacWalk/dd) finds
+On Windows, Visual Studio with the Desktop C++ workload; `dd.ps1` finds
 it and uses its CMake and Ninja:
 
 ```powershell
-.\dd.ps1 build                  # both configurations
-.\dd.ps1 test --label headless  # the offline suite and an agent's session, both configurations, no window
-.\dd.ps1 run                    # build Release, then wait for the browser to exit
+.\dd.ps1 build             # both configurations
+.\dd.ps1 test -L headless  # the offline suite and an agent's session, both configurations, no window
+.\dd.ps1 run               # build Release, then wait for the browser to exit
 ```
 
-`--label potato` runs the same; neither runs dd's visible smoke check or the `network` tests. The self-test
+`-L potato` runs the same; neither runs the `network` tests. The self-test
 prints every case and its totals. `ctest --preset debug -L headless -V --no-tests=error` (or `release`) reruns
 the tests without building. The executables, `Exe\potato-64.exe` and `potato-64d.exe` (Debug), are GUI programs,
 so pipe one for PowerShell to wait: `& .\Exe\potato-64.exe --test-offline 2>&1 | Out-Host`.
 
-On Linux, GCC 13 or later, CMake 3.21, Ninja and the packages
-[libdesktop's README](https://github.com/ZacWalk/libdesktop#building-and-testing) lists; dd starts no GUI target
-there, so run the browser from `Exe/`:
+On Linux (GCC 13+, CMake 3.21+, Ninja and the packages
+[libdesktop's README](https://github.com/ZacWalk/libdesktop#building-and-testing) lists) and macOS (Xcode
+Command Line Tools, CMake and Ninja), build with `./dd` or directly with the presets:
 
 ```bash
-cmake --preset linux-release && cmake --build --preset linux-release   # or linux-debug
+cmake --preset linux-release && cmake --build --preset linux-release   # or linux-debug / macos-release / macos-debug
 ctest --preset linux-release -L headless
 ./Exe/potato-64                                                        # potato-64d for Debug
 ```
 
 Its test modes need no display; `--eval:` runs on SDL's offscreen driver, `SDL_VIDEODRIVER=offscreen`. The engine
-alone builds anywhere with a C++20 compiler:
+alone builds anywhere with a C++23 compiler:
 
 ```powershell
 cmake -S . -B build\engine -DPOTATO_BUILD_APP=OFF -DCMAKE_BUILD_TYPE=Release
@@ -126,7 +129,7 @@ cmake --build build\engine
 ctest --test-dir build\engine -L webvis --output-on-failure
 ```
 
-The diagnostic modes write to the console: `.\dd.ps1 layout --file test-files/bbc-news.html --width 1902 --dump 4`
+The diagnostic modes write to the console: `.\dd.ps1 layout test-files/bbc-news.html --width:1902 --dump:4`
 lays out a local page with no window, `Exe\potato-64.exe --render:<file-or-url> --png:page.png --width:1280`
 draws one into a PNG, `.\dd.ps1 analyze-wiki-css` extracts Wikipedia's stylesheet variables, and
 `Exe\potato-64.exe -mcp` serves libdesktop's agent mode, the browser out of sight. [AGENTS.md](AGENTS.md#testing)
@@ -135,10 +138,10 @@ describes every mode.
 ### Icon
 
 `python tools\generate_icon.py` regenerates `src\potato\res\potato.ico`, the coral HTML brackets in nine sizes,
-and `src\potato\res\app-icon.bmp`, the title bar's logo and the window's icon on Linux under X11 (Wayland takes
-it from a desktop launcher, which Potato does not install). `--check` verifies without writing;
-`--output tmp\icon-128.png --size 128` exports a size. It needs only Python 3.9 and the vendored
-`tools\iconlib.py`.
+`src\potato\res\app-icon.icns` (macOS), and `src\potato\res\app-icon.bmp`, the title bar's logo and the window's
+icon on Linux under X11 (Wayland takes it from a desktop launcher, which Potato does not install). `--check`
+verifies without writing; `--output tmp\icon-128.png --size 128` exports a size. It needs only Python 3.9 and
+the vendored `tools\iconlib.py`.
 
 ### Screenshot
 
@@ -154,8 +157,9 @@ python ..\libdesktop\tools\mcp_client.py --exe Exe\potato-64.exe `
 
 ## Documentation
 
-- [AGENTS.md](AGENTS.md) — architecture, testing and conventions, for contributors and coding agents
+- [docs/mcp.md](docs/mcp.md) — registering and driving Potato as an MCP server
 - [docs/architecture.md](docs/architecture.md) — how libwebvis turns a page into pixels, step by step
+- [AGENTS.md](AGENTS.md) — architecture, testing and conventions, for contributors and coding agents
 
 ## License
 

@@ -5,10 +5,13 @@
 
 #pragma once
 
+#include <algorithm>
 #include <cstdint>
 #include <cstdarg>
 #include <cmath>
 #include <cstdio>
+#include <numbers>
+#include <ranges>
 #include <stdexcept>
 
 #include "webvis.h"
@@ -626,7 +629,7 @@ namespace webvis
 	class point_i;
 	class recti;
 
-	static constexpr double d_pi = 3.14159265358979323846;
+	static constexpr double d_pi = std::numbers::pi;
 
 	//////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 	//////////////////////////////////////////////////////////////////////////////////////////////////////////////////
@@ -976,8 +979,9 @@ namespace webvis
 
 	inline void trim(std::string& s)
 	{
-		s.erase(s.begin(), std::find_if(s.begin(), s.end(), [](const int ch) { return !is_space_char(ch); }));
-		s.erase(std::find_if(s.rbegin(), s.rend(), [](const int ch) { return !is_space_char(ch); }).base(), s.end());
+		s.erase(s.begin(), std::ranges::find_if(s, [](const int ch) { return !is_space_char(ch); }));
+		s.erase(std::ranges::find_if(std::views::reverse(s), [](const int ch) { return !is_space_char(ch); }).base(),
+		        s.end());
 	}
 
 	inline std::string trimmed(const std::string& ss)
@@ -996,9 +1000,9 @@ namespace webvis
 
 		while (isspace(*p)) p++;
 		while (*p) result += static_cast<char>(tolower(*p++));
-		result
-			.erase(std::find_if(result.rbegin(), result.rend(), [](const int ch) { return !is_space_char(ch); }).base(),
-		           result.end());
+		result.erase(std::ranges::find_if(std::views::reverse(result), [](const int ch) { return !is_space_char(ch); })
+		                 .base(),
+		             result.end());
 
 		return result;
 	}
@@ -1312,7 +1316,7 @@ namespace webvis
 
 		void fromString(const std::string& str, const char* predefs = "", const int defValue = 0)
 		{
-			if (str.size() > 5 && str.substr(0, 4) == "calc")
+			if (str.size() > 5 && str.starts_with("calc"))
 			{
 				parse_calc(str);
 				return;
