@@ -3,7 +3,7 @@
   "dependencies": {
     "libdesktop": {
       "url": "https://github.com/ZacWalk/libdesktop.git",
-      "commit": "583a631f81d9feba60cbd145ff66f701f765b0ad",
+      "commit": "b5d080ac031148c1569ee87180f21468acc52cc9",
       "method": "application",
       "sibling": "../libdesktop"
     }
