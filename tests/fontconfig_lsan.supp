@@ -1,0 +1,2 @@
+# Fontconfig's process-wide configuration, initialized on a Pango worker.
+leak:FcInit

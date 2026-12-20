@@ -20,4 +20,17 @@ jobs:
 
       - name: Build and test Debug and Release
         shell: pwsh
-        run: .\dd.ps1 test
+        run: .\dd.ps1 test -L headless
+
+  asan:
+    runs-on: windows-2025-vs2026
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Build and test with AddressSanitizer
+        shell: pwsh
+        run: .\dd.ps1 asan -L headless

@@ -1,0 +1,956 @@
+/* pt_url.c - URL resolution, path identity, escaping, command-line splitting and address suggestions. */
+
+#include "pt.h"
+
+#include "libdesktop/sys/info.h"
+#include "libdesktop/sys/path.h"
+#include "libdesktop/text/case.h"
+#include "libdesktop/text/strings.h"
+#include "libdesktop/text/utf.h"
+
+#include <ctype.h>
+#include <stdio.h>
+#include <string.h>
+
+const pt_bookmark pt_bookmarks[PT_BOOKMARK_COUNT] = {
+	{DD_STR("Google"), DD_STR("https://www.google.com/")},
+	{DD_STR("Wikipedia"), DD_STR("https://en.wikipedia.org/wiki/Main_Page")},
+	{DD_STR("BBC News"), DD_STR("https://www.bbc.com/news")},
+	{DD_STR("Hacker News"), DD_STR("https://news.ycombinator.com/")},
+	{DD_STR("GitHub"), DD_STR("https://github.com/")},
+	{DD_STR("Stack Overflow"), DD_STR("https://stackoverflow.com/")},
+	{DD_STR("Reddit"), DD_STR("https://www.reddit.com/")},
+	{DD_STR("Diffractor"), DD_STR("https://diffractor.com/")},
+};
+
+const int32_t pt_zoom_levels[PT_ZOOM_COUNT] = {
+	25, 33, 50, 67, 75, 80, 90, 100, 110, 125, 150, 175, 200, 250, 300, 400, 500,
+};
+
+static uint8_t ascii_lower(uint8_t c)
+{
+	return (uint8_t)(c >= 'A' && c <= 'Z' ? c - 'A' + 'a' : c);
+}
+
+static bool ascii_ieq_n(const uint8_t* a, const uint8_t* b, size_t len)
+{
+	for (size_t i = 0; i < len; ++i)
+	{
+		if (ascii_lower(a[i]) != ascii_lower(b[i]))
+		{
+			return false;
+		}
+	}
+	return true;
+}
+
+static bool is_sep(uint8_t c)
+{
+	return c == '/' || c == '\\';
+}
+
+bool pt_windows_path_semantics(void)
+{
+	return sys_environment_facts_now().family == (uint8_t)SYS_FAMILY_WINDOWS;
+}
+
+bool pt_case_insensitive_paths(void)
+{
+	const uint8_t fam = sys_environment_facts_now().family;
+	return fam == (uint8_t)SYS_FAMILY_WINDOWS || fam == (uint8_t)SYS_FAMILY_MAC;
+}
+
+bool pt_is_web_url(dd_string url)
+{
+	if (url.len >= 7 && ascii_ieq_n(url.p, (const uint8_t*)"http://", 7))
+	{
+		return true;
+	}
+	return url.len >= 8 && ascii_ieq_n(url.p, (const uint8_t*)"https://", 8);
+}
+
+bool pt_has_scheme(dd_string text)
+{
+	size_t colon = SIZE_MAX;
+	for (size_t i = 0; i < text.len; ++i)
+	{
+		if (text.p[i] == ':')
+		{
+			colon = i;
+			break;
+		}
+	}
+	if (colon == SIZE_MAX || colon < 2)
+	{
+		return false;
+	}
+	if (!isalpha(text.p[0]))
+	{
+		return false;
+	}
+	for (size_t i = 1; i < colon; ++i)
+	{
+		const uint8_t c = text.p[i];
+		if (!isalnum(c) && c != '+' && c != '-' && c != '.')
+		{
+			return false;
+		}
+	}
+	size_t port_end = text.len;
+	for (size_t i = colon + 1; i < text.len; ++i)
+	{
+		if (text.p[i] == '/')
+		{
+			port_end = i;
+			break;
+		}
+	}
+	const size_t port_len = port_end - (colon + 1);
+	if (port_len > 0)
+	{
+		bool all_digits = true;
+		for (size_t i = colon + 1; i < port_end; ++i)
+		{
+			if (text.p[i] < '0' || text.p[i] > '9')
+			{
+				all_digits = false;
+				break;
+			}
+		}
+		if (all_digits)
+		{
+			return false;
+		}
+	}
+	return true;
+}
+
+bool pt_is_switch(dd_string arg)
+{
+	if (arg.len > 0 && arg.p[0] == '-')
+	{
+		return true;
+	}
+	return arg.len > 0 && arg.p[0] == '/' && pt_windows_path_semantics();
+}
+
+static dd_string trim_fragment(dd_string s)
+{
+	for (size_t i = 0; i < s.len; ++i)
+	{
+		if (s.p[i] == '#')
+		{
+			return dd_string_make(s.p, i);
+		}
+	}
+	return s;
+}
+
+bool pt_same_document(dd_string a, dd_string b)
+{
+	a = trim_fragment(a);
+	b = trim_fragment(b);
+	if (pt_is_web_url(a) || pt_is_web_url(b))
+	{
+		return dd_string_eq(a, b);
+	}
+	if (a.len != b.len)
+	{
+		return false;
+	}
+	const bool fold_case = pt_case_insensitive_paths();
+	for (size_t i = 0; i < a.len; ++i)
+	{
+		uint8_t ca = a.p[i] == '\\' ? (uint8_t)'/' : a.p[i];
+		uint8_t cb = b.p[i] == '\\' ? (uint8_t)'/' : b.p[i];
+		if (fold_case)
+		{
+			ca = ascii_lower(ca);
+			cb = ascii_lower(cb);
+		}
+		if (ca != cb)
+		{
+			return false;
+		}
+	}
+	return true;
+}
+
+bool pt_is_plain_text(dd_string content_type)
+{
+	size_t end = content_type.len;
+	for (size_t i = 0; i < content_type.len; ++i)
+	{
+		if (content_type.p[i] == ';')
+		{
+			end = i;
+			break;
+		}
+	}
+	size_t start = 0;
+	while (start < end && content_type.p[start] == ' ')
+	{
+		start++;
+	}
+	while (end > start && content_type.p[end - 1] == ' ')
+	{
+		end--;
+	}
+	const dd_string media = dd_string_make(content_type.p + start, end - start);
+	return media.len == 10 && ascii_ieq_n(media.p, (const uint8_t*)"text/plain", 10);
+}
+
+size_t pt_find_ignoring_case(dd_string text, dd_string needle)
+{
+	if (needle.len == 0)
+	{
+		return 0;
+	}
+	if (needle.len > text.len)
+	{
+		return SIZE_MAX;
+	}
+	for (size_t i = 0; i + needle.len <= text.len; ++i)
+	{
+		if (ascii_ieq_n(text.p + i, needle.p, needle.len))
+		{
+			return i;
+		}
+	}
+	return SIZE_MAX;
+}
+
+static int hex_val(uint8_t c)
+{
+	if (c >= '0' && c <= '9')
+	{
+		return (int)(c - '0');
+	}
+	if (c >= 'a' && c <= 'f')
+	{
+		return (int)(c - 'a' + 10);
+	}
+	if (c >= 'A' && c <= 'F')
+	{
+		return (int)(c - 'A' + 10);
+	}
+	return -1;
+}
+
+dd_string pt_percent_decode(dd_string text, dd_arena* out)
+{
+	uint8_t* buf = (uint8_t*)dd_arena_alloc_uninit(out, text.len + 1, 1);
+	if (buf == NULL)
+	{
+		return dd_string_make(NULL, 0);
+	}
+	size_t len = 0;
+	for (size_t i = 0; i < text.len; ++i)
+	{
+		if (text.p[i] == '%' && i + 2 < text.len)
+		{
+			const int hi = hex_val(text.p[i + 1]);
+			const int lo = hex_val(text.p[i + 2]);
+			if (hi >= 0 && lo >= 0)
+			{
+				buf[len++] = (uint8_t)(hi * 16 + lo);
+				i += 2;
+				continue;
+			}
+		}
+		buf[len++] = text.p[i];
+	}
+	buf[len] = 0;
+	return dd_string_make(buf, len);
+}
+
+void pt_split_fragment(dd_string url, dd_string* out_doc, dd_string* out_fragment)
+{
+	for (size_t i = 0; i < url.len; ++i)
+	{
+		if (url.p[i] == '#')
+		{
+			*out_doc = dd_string_make(url.p, i);
+			*out_fragment = dd_string_make(url.p + i + 1, url.len - (i + 1));
+			return;
+		}
+	}
+	*out_doc = url;
+	*out_fragment = dd_string_make(NULL, 0);
+}
+
+static bool has_hash(dd_string s)
+{
+	for (size_t i = 0; i < s.len; ++i)
+	{
+		if (s.p[i] == '#')
+		{
+			return true;
+		}
+	}
+	return false;
+}
+
+dd_string pt_redirected_url(dd_string asked, dd_string landed, dd_arena* out)
+{
+	dd_string doc;
+	dd_string frag;
+	pt_split_fragment(asked, &doc, &frag);
+	if (landed.len == 0 || dd_string_eq(landed, doc))
+	{
+		return dd_arena_string(out, asked);
+	}
+	if (frag.len == 0 || has_hash(landed))
+	{
+		return dd_arena_string(out, landed);
+	}
+	uint8_t* buf = (uint8_t*)dd_arena_alloc_uninit(out, landed.len + 1 + frag.len + 1, 1);
+	if (buf == NULL)
+	{
+		return dd_string_make(NULL, 0);
+	}
+	memcpy(buf, landed.p, landed.len);
+	buf[landed.len] = '#';
+	memcpy(buf + landed.len + 1, frag.p, frag.len);
+	buf[landed.len + 1 + frag.len] = 0;
+	return dd_string_make(buf, landed.len + 1 + frag.len);
+}
+
+static dd_string arena_concat2(dd_arena* out, dd_string a, dd_string b)
+{
+	uint8_t* buf = (uint8_t*)dd_arena_alloc_uninit(out, a.len + b.len + 1, 1);
+	if (buf == NULL)
+	{
+		return dd_string_make(NULL, 0);
+	}
+	if (a.len != 0)
+	{
+		memcpy(buf, a.p, a.len);
+	}
+	if (b.len != 0)
+	{
+		memcpy(buf + a.len, b.p, b.len);
+	}
+	buf[a.len + b.len] = 0;
+	return dd_string_make(buf, a.len + b.len);
+}
+
+static dd_string normalize_url_path(dd_string path, dd_arena* out)
+{
+	if (path.len == 0)
+	{
+		return dd_string_cstr("/");
+	}
+	uint8_t* buf = (uint8_t*)dd_arena_alloc_uninit(out, path.len + 2, 1);
+	if (buf == NULL)
+	{
+		return dd_string_make(NULL, 0);
+	}
+	size_t out_len = 0;
+	size_t i = 0;
+	const bool leading_slash = path.p[0] == '/';
+	if (leading_slash)
+	{
+		buf[out_len++] = '/';
+		i = 1;
+	}
+	while (i < path.len)
+	{
+		size_t seg_start = i;
+		while (i < path.len && path.p[i] != '/')
+		{
+			i++;
+		}
+		const size_t seg_len = i - seg_start;
+		const bool trailing_slash = i < path.len && path.p[i] == '/';
+		if (trailing_slash)
+		{
+			i++;
+		}
+		if (seg_len == 0 || (seg_len == 1 && path.p[seg_start] == '.'))
+		{
+			continue;
+		}
+		if (seg_len == 2 && path.p[seg_start] == '.' && path.p[seg_start + 1] == '.')
+		{
+			if (out_len > (leading_slash ? 1u : 0u))
+			{
+				if (buf[out_len - 1] == '/')
+				{
+					out_len--;
+				}
+				while (out_len > (leading_slash ? 1u : 0u) && buf[out_len - 1] != '/')
+				{
+					out_len--;
+				}
+			}
+			continue;
+		}
+		if (out_len > 0 && buf[out_len - 1] != '/')
+		{
+			buf[out_len++] = '/';
+		}
+		memcpy(buf + out_len, path.p + seg_start, seg_len);
+		out_len += seg_len;
+		if (trailing_slash)
+		{
+			buf[out_len++] = '/';
+		}
+	}
+	if (out_len == 0 && leading_slash)
+	{
+		buf[out_len++] = '/';
+	}
+	buf[out_len] = 0;
+	return dd_string_make(buf, out_len);
+}
+
+static bool is_drive_path(dd_string p)
+{
+	return p.len >= 2 && isalpha(p.p[0]) && p.p[1] == ':';
+}
+
+static dd_string file_url_to_path(dd_string url, dd_arena* out)
+{
+	if (url.len < 7 || !ascii_ieq_n(url.p, (const uint8_t*)"file://", 7))
+	{
+		return dd_string_make(NULL, 0);
+	}
+	dd_string rest = dd_string_make(url.p + 7, url.len - 7);
+	if (rest.len >= 10 && ascii_ieq_n(rest.p, (const uint8_t*)"localhost", 9) && rest.p[9] == '/')
+	{
+		rest = dd_string_make(rest.p + 9, rest.len - 9);
+	}
+	if (pt_windows_path_semantics())
+	{
+		if (rest.len >= 3 && rest.p[0] == '/' && isalpha(rest.p[1]) && rest.p[2] == ':')
+		{
+			rest = dd_string_make(rest.p + 1, rest.len - 1);
+		}
+		else if (rest.len > 0 && rest.p[0] != '/' && !is_drive_path(rest))
+		{
+			rest = arena_concat2(out, dd_string_cstr("\\\\"), rest);
+		}
+	}
+	dd_string decoded = pt_percent_decode(rest, out);
+	if (pt_windows_path_semantics())
+	{
+		uint8_t* buf = (uint8_t*)dd_arena_alloc_uninit(out, decoded.len + 1, 1);
+		if (buf == NULL)
+		{
+			return dd_string_make(NULL, 0);
+		}
+		for (size_t i = 0; i < decoded.len; ++i)
+		{
+			buf[i] = decoded.p[i] == '/' ? (uint8_t)'\\' : decoded.p[i];
+		}
+		buf[decoded.len] = 0;
+		return dd_string_make(buf, decoded.len);
+	}
+	return decoded;
+}
+
+static dd_string normalize_local_join(dd_string base_dir, dd_string rel, dd_arena* out)
+{
+	const bool win = pt_windows_path_semantics();
+	const uint8_t sep = win ? (uint8_t)'\\' : (uint8_t)'/';
+	size_t prefix_len = 0;
+	if (win && is_drive_path(base_dir))
+	{
+		prefix_len = 2;
+	}
+	const dd_string prefix = dd_string_make(base_dir.p, prefix_len);
+	const dd_string base_tail = dd_string_make(base_dir.p + prefix_len, base_dir.len - prefix_len);
+	uint8_t* joined = (uint8_t*)dd_arena_alloc_uninit(out, base_tail.len + 1 + rel.len + 2, 1);
+	if (joined == NULL)
+	{
+		return dd_string_make(NULL, 0);
+	}
+	size_t jlen = 0;
+	for (size_t i = 0; i < base_tail.len; ++i)
+	{
+		joined[jlen++] = base_tail.p[i] == '\\' ? (uint8_t)'/' : base_tail.p[i];
+	}
+	if (jlen == 0 || joined[jlen - 1] != '/')
+	{
+		joined[jlen++] = '/';
+	}
+	for (size_t i = 0; i < rel.len; ++i)
+	{
+		joined[jlen++] = rel.p[i] == '\\' ? (uint8_t)'/' : rel.p[i];
+	}
+	const dd_string norm = normalize_url_path(dd_string_make(joined, jlen), out);
+	dd_string full = arena_concat2(out, prefix, norm);
+	if (win)
+	{
+		uint8_t* buf = (uint8_t*)dd_arena_alloc_uninit(out, full.len + 1, 1);
+		if (buf == NULL)
+		{
+			return dd_string_make(NULL, 0);
+		}
+		for (size_t i = 0; i < full.len; ++i)
+		{
+			buf[i] = full.p[i] == '/' ? sep : full.p[i];
+		}
+		buf[full.len] = 0;
+		return dd_string_make(buf, full.len);
+	}
+	return full;
+}
+
+dd_string pt_resolve_url(dd_string base, dd_string rel, dd_arena* out)
+{
+	if (rel.len == 0)
+	{
+		return dd_arena_string(out, base);
+	}
+	if (rel.len >= 7 && ascii_ieq_n(rel.p, (const uint8_t*)"file://", 7))
+	{
+		return file_url_to_path(rel, out);
+	}
+	if (pt_has_scheme(rel))
+	{
+		return dd_arena_string(out, rel);
+	}
+	if (pt_windows_path_semantics() && is_drive_path(rel))
+	{
+		return dd_arena_string(out, rel);
+	}
+	if (rel.p[0] == '#')
+	{
+		dd_string base_doc;
+		dd_string unused;
+		pt_split_fragment(base, &base_doc, &unused);
+		return arena_concat2(out, base_doc, rel);
+	}
+
+	if (pt_is_web_url(base))
+	{
+		size_t scheme_end = 0;
+		while (scheme_end < base.len && base.p[scheme_end] != ':')
+		{
+			scheme_end++;
+		}
+		const dd_string scheme = dd_string_make(base.p, scheme_end);
+		if (rel.len >= 2 && rel.p[0] == '/' && rel.p[1] == '/')
+		{
+			dd_string with_colon = arena_concat2(out, scheme, dd_string_cstr(":"));
+			return arena_concat2(out, with_colon, rel);
+		}
+		const size_t auth_start = scheme_end + 3;
+		size_t path_start = auth_start;
+		while (path_start < base.len && base.p[path_start] != '/' && base.p[path_start] != '?' &&
+		       base.p[path_start] != '#')
+		{
+			path_start++;
+		}
+		const dd_string origin = dd_string_make(base.p, path_start);
+		if (rel.p[0] == '/')
+		{
+			dd_string rel_path = rel;
+			dd_string rel_tail = dd_string_make(NULL, 0);
+			for (size_t i = 0; i < rel.len; ++i)
+			{
+				if (rel.p[i] == '?' || rel.p[i] == '#')
+				{
+					rel_path = dd_string_make(rel.p, i);
+					rel_tail = dd_string_make(rel.p + i, rel.len - i);
+					break;
+				}
+			}
+			dd_string norm = normalize_url_path(rel_path, out);
+			return arena_concat2(out, origin, arena_concat2(out, norm, rel_tail));
+		}
+		size_t base_q = base.len;
+		for (size_t i = path_start; i < base.len; ++i)
+		{
+			if (base.p[i] == '?' || base.p[i] == '#')
+			{
+				base_q = i;
+				break;
+			}
+		}
+		const dd_string base_path = path_start < base_q ? dd_string_make(base.p + path_start, base_q - path_start)
+		                                                : dd_string_cstr("/");
+		if (rel.p[0] == '?')
+		{
+			return arena_concat2(out, origin, arena_concat2(out, base_path, rel));
+		}
+		size_t dir_end = base_path.len;
+		while (dir_end > 0 && base_path.p[dir_end - 1] != '/')
+		{
+			dir_end--;
+		}
+		const dd_string dir = dir_end > 0 ? dd_string_make(base_path.p, dir_end) : dd_string_cstr("/");
+		dd_string rel_path = rel;
+		dd_string rel_tail = dd_string_make(NULL, 0);
+		for (size_t i = 0; i < rel.len; ++i)
+		{
+			if (rel.p[i] == '?' || rel.p[i] == '#')
+			{
+				rel_path = dd_string_make(rel.p, i);
+				rel_tail = dd_string_make(rel.p + i, rel.len - i);
+				break;
+			}
+		}
+		dd_string combined = arena_concat2(out, dir, rel_path);
+		dd_string norm = normalize_url_path(combined, out);
+		return arena_concat2(out, origin, arena_concat2(out, norm, rel_tail));
+	}
+
+	/* Local file base path. */
+	if (base.len > 0)
+	{
+		dd_string base_doc;
+		dd_string unused;
+		pt_split_fragment(base, &base_doc, &unused);
+		if (is_sep(rel.p[0]))
+		{
+			if (pt_windows_path_semantics() && is_drive_path(base_doc))
+			{
+				return normalize_local_join(dd_string_make(base_doc.p, 2), rel, out);
+			}
+			return dd_arena_string(out, rel);
+		}
+		size_t dir_end = base_doc.len;
+		while (dir_end > 0 && !is_sep(base_doc.p[dir_end - 1]))
+		{
+			dir_end--;
+		}
+		if (dir_end > 0)
+		{
+			return normalize_local_join(dd_string_make(base_doc.p, dir_end), rel, out);
+		}
+	}
+
+	return dd_arena_string(out, rel);
+}
+
+dd_string pt_absolute_file_path(dd_string value, dd_arena* out)
+{
+	dd_string path = value;
+	if (path.len >= 7 && ascii_ieq_n(path.p, (const uint8_t*)"file://", 7))
+	{
+		path = file_url_to_path(path, out);
+	}
+	const bool drive = path.len >= 3 && isalpha(path.p[0]) && path.p[1] == ':' && is_sep(path.p[2]);
+	const bool rooted = path.len > 0 && is_sep(path.p[0]);
+	if (drive || rooted)
+	{
+		return dd_arena_string(out, path);
+	}
+	uint8_t cur_buf[PT_URL_CAP];
+	dd_string cur;
+	if (sys_folder_path(SYS_FOLDER_CURRENT, dd_slice_u8_make(cur_buf, sizeof cur_buf), &cur, NULL) != DD_OK ||
+	    cur.len == 0)
+	{
+		return dd_arena_string(out, path);
+	}
+	const uint8_t sep = pt_windows_path_semantics() ? (uint8_t)'\\' : (uint8_t)'/';
+	const bool need_sep = !is_sep(cur.p[cur.len - 1]);
+	uint8_t* buf = (uint8_t*)dd_arena_alloc_uninit(out, cur.len + (need_sep ? 1u : 0u) + path.len + 1, 1);
+	if (buf == NULL)
+	{
+		return dd_string_make(NULL, 0);
+	}
+	memcpy(buf, cur.p, cur.len);
+	size_t len = cur.len;
+	if (need_sep)
+	{
+		buf[len++] = sep;
+	}
+	memcpy(buf + len, path.p, path.len);
+	len += path.len;
+	buf[len] = 0;
+	return dd_string_make(buf, len);
+}
+
+dd_string pt_typed_url(dd_string text, dd_arena* out)
+{
+	const dd_string trimmed = txt_str_trim(text);
+	if (trimmed.len == 0)
+	{
+		return dd_string_make(NULL, 0);
+	}
+	if (pt_has_scheme(trimmed))
+	{
+		uint8_t* buf = (uint8_t*)dd_arena_alloc_uninit(out, trimmed.len + 1, 1);
+		if (buf == NULL)
+		{
+			return dd_string_make(NULL, 0);
+		}
+		memcpy(buf, trimmed.p, trimmed.len);
+		for (size_t i = 0; i < trimmed.len && buf[i] != ':'; ++i)
+		{
+			buf[i] = ascii_lower(buf[i]);
+		}
+		buf[trimmed.len] = 0;
+		return dd_string_make(buf, trimmed.len);
+	}
+	if (is_drive_path(trimmed) || is_sep(trimmed.p[0]))
+	{
+		return dd_arena_string(out, trimmed);
+	}
+	const dd_arena_mark mark = dd_arena_save(out);
+	const dd_string local = pt_absolute_file_path(trimmed, out);
+	sys_file_info info;
+	if (local.len != 0 && sys_path_info(local, &info, NULL) == DD_OK)
+	{
+		return local;
+	}
+	dd_arena_restore(out, mark);
+	return arena_concat2(out, dd_string_cstr("https://"), trimmed);
+}
+
+dd_string pt_html_escape(dd_string text, dd_arena* out)
+{
+	size_t needed = 0;
+	for (size_t i = 0; i < text.len; ++i)
+	{
+		switch (text.p[i])
+		{
+		case '&': needed += 5; break;
+		case '<':
+		case '>': needed += 4; break;
+		case '"': needed += 6; break;
+		default: needed += 1; break;
+		}
+	}
+	uint8_t* buf = (uint8_t*)dd_arena_alloc_uninit(out, needed + 1, 1);
+	if (buf == NULL)
+	{
+		return dd_string_make(NULL, 0);
+	}
+	size_t pos = 0;
+	for (size_t i = 0; i < text.len; ++i)
+	{
+		switch (text.p[i])
+		{
+		case '&':
+			memcpy(buf + pos, "&amp;", 5);
+			pos += 5;
+			break;
+		case '<':
+			memcpy(buf + pos, "&lt;", 4);
+			pos += 4;
+			break;
+		case '>':
+			memcpy(buf + pos, "&gt;", 4);
+			pos += 4;
+			break;
+		case '"':
+			memcpy(buf + pos, "&quot;", 6);
+			pos += 6;
+			break;
+		default: buf[pos++] = text.p[i]; break;
+		}
+	}
+	buf[pos] = 0;
+	return dd_string_make(buf, pos);
+}
+
+dd_string pt_plain_text_page(dd_string bytes, dd_string content_type, dd_arena* out)
+{
+	const dd_string utf8 = wv_decode_to_utf8(bytes, content_type, out);
+	const dd_string escaped = pt_html_escape(utf8, out);
+	const dd_string head = dd_string_cstr("<html><body><pre style=\"white-space:pre-wrap\">");
+	const dd_string tail = dd_string_cstr("</pre></body></html>");
+	return arena_concat2(out, head, arena_concat2(out, escaped, tail));
+}
+
+size_t pt_suggest_urls(const pt_history_entry* history, size_t history_count, dd_string text, dd_slice_string out,
+                       size_t* match_offsets, size_t* match_lengths)
+{
+	size_t count = 0;
+	const size_t cap = out.len < PT_MAX_SUGGESTIONS ? out.len : PT_MAX_SUGGESTIONS;
+	for (size_t i = history_count; i-- > 0 && count < cap;)
+	{
+		const dd_string url = dd_string_cstr(history[i].url);
+		if (url.len == 0)
+		{
+			continue;
+		}
+		const size_t at = text.len == 0 ? 0 : pt_find_ignoring_case(url, text);
+		if (at == SIZE_MAX)
+		{
+			continue;
+		}
+		bool dup = false;
+		for (size_t k = 0; k < count; ++k)
+		{
+			if (dd_string_eq(out.p[k], url))
+			{
+				dup = true;
+				break;
+			}
+		}
+		if (!dup)
+		{
+			out.p[count] = url;
+			if (match_offsets != NULL)
+			{
+				match_offsets[count] = at;
+			}
+			if (match_lengths != NULL)
+			{
+				match_lengths[count] = text.len;
+			}
+			count++;
+		}
+	}
+	for (size_t i = 0; i < PT_BOOKMARK_COUNT && count < cap; ++i)
+	{
+		const dd_string url = pt_bookmarks[i].url;
+		const size_t at = text.len == 0 ? 0 : pt_find_ignoring_case(url, text);
+		if (at == SIZE_MAX)
+		{
+			continue;
+		}
+		bool dup = false;
+		for (size_t k = 0; k < count; ++k)
+		{
+			if (dd_string_eq(out.p[k], url))
+			{
+				dup = true;
+				break;
+			}
+		}
+		if (!dup)
+		{
+			out.p[count] = url;
+			if (match_offsets != NULL)
+			{
+				match_offsets[count] = at;
+			}
+			if (match_lengths != NULL)
+			{
+				match_lengths[count] = text.len;
+			}
+			count++;
+		}
+	}
+	return count;
+}
+
+size_t pt_command_line_tokens(dd_string command_line, dd_slice_u8 storage, dd_slice_string out)
+{
+	size_t count = 0;
+	size_t used = 0;
+	size_t i = 0;
+	while (i < command_line.len && count < out.len)
+	{
+		while (i < command_line.len && (command_line.p[i] == ' ' || command_line.p[i] == '\t'))
+		{
+			i++;
+		}
+		if (i >= command_line.len)
+		{
+			break;
+		}
+		uint8_t quote = 0;
+		const size_t start = used;
+		if (command_line.p[i] == '"' || command_line.p[i] == '\'')
+		{
+			quote = command_line.p[i++];
+		}
+		while (i < command_line.len)
+		{
+			const uint8_t c = command_line.p[i];
+			if (quote != 0)
+			{
+				if (c == quote)
+				{
+					i++;
+					break;
+				}
+			}
+			else if (c == ' ' || c == '\t')
+			{
+				break;
+			}
+			if (used + 1 < storage.len)
+			{
+				storage.p[used++] = c;
+			}
+			i++;
+		}
+		if (used < storage.len)
+		{
+			storage.p[used++] = 0;
+		}
+		out.p[count++] = dd_string_make(storage.p + start, used > start ? used - start - 1 : 0);
+	}
+	return count;
+}
+
+static dd_string escape_mnemonic(dd_string s, dd_arena* out)
+{
+	size_t extra = 0;
+	for (size_t i = 0; i < s.len; ++i)
+	{
+		if (s.p[i] == '&')
+		{
+			extra++;
+		}
+	}
+	uint8_t* buf = (uint8_t*)dd_arena_alloc_uninit(out, s.len + extra + 1, 1);
+	if (buf == NULL)
+	{
+		return dd_string_make(NULL, 0);
+	}
+	size_t pos = 0;
+	for (size_t i = 0; i < s.len; ++i)
+	{
+		buf[pos++] = s.p[i];
+		if (s.p[i] == '&')
+		{
+			buf[pos++] = '&';
+		}
+	}
+	buf[pos] = 0;
+	return dd_string_make(buf, pos);
+}
+
+dd_string pt_menu_text(dd_string text, dd_arena* out)
+{
+	enum
+	{
+		LONGEST = 60
+	};
+	if (text.len >= 8 && memcmp(text.p, "https://", 8) == 0)
+	{
+		text = dd_string_make(text.p + 8, text.len - 8);
+	}
+	else if (text.len >= 7 && memcmp(text.p, "http://", 7) == 0)
+	{
+		text = dd_string_make(text.p + 7, text.len - 7);
+	}
+	if (text.len <= LONGEST)
+	{
+		return escape_mnemonic(text, out);
+	}
+	size_t head = LONGEST / 3;
+	while (head > 0 && txt_utf8_is_continuation(text.p[head]))
+	{
+		head--;
+	}
+	size_t tail = text.len - (LONGEST - head - 1);
+	while (tail < text.len && txt_utf8_is_continuation(text.p[tail]))
+	{
+		tail++;
+	}
+	const size_t tail_len = text.len - tail;
+	uint8_t* buf = (uint8_t*)dd_arena_alloc_uninit(out, head + 3 + tail_len + 1, 1);
+	if (buf == NULL)
+	{
+		return dd_string_make(NULL, 0);
+	}
+	memcpy(buf, text.p, head);
+	buf[head] = 0xE2;
+	buf[head + 1] = 0x80;
+	buf[head + 2] = 0xA6;
+	memcpy(buf + head + 3, text.p + tail, tail_len);
+	const size_t n = head + 3 + tail_len;
+	buf[n] = 0;
+	return escape_mnemonic(dd_string_make(buf, n), out);
+}

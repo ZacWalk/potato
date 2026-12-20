@@ -1,0 +1,1646 @@
+/* wv_core.c - what the rest of the engine builds with: vectors, maps and strings in arenas, CSS lengths and
+   calc(), colours, keyword tables, charset decoding, and the host global. */
+
+#include "wv_internal.h"
+
+static const wv_host* g_host;
+
+void wv_set_host(const wv_host* host)
+{
+	g_host = host;
+}
+
+const wv_host* wv_current_host(void)
+{
+	return g_host;
+}
+
+const char wv_empty[] = "";
+
+/* ---- Vectors and maps -------------------------------------------------------------------------------------- */
+
+void* wv_grow_(dd_arena* a, void* p, uint32_t* cap, uint32_t need, size_t size)
+{
+	uint32_t grown = *cap < 4 ? 4 : *cap;
+	while (grown < need)
+	{
+		if (grown > UINT32_MAX / 2)
+		{
+			grown = need;
+			break;
+		}
+		grown *= 2;
+	}
+	if ((uint64_t)grown * size > SIZE_MAX / 2)
+	{
+		a->failed = true;
+		return p;
+	}
+	void* q = dd_arena_grow(a, p, (size_t)*cap * size, (size_t)grown * size, 8);
+	if (q == NULL)
+	{
+		return p;
+	}
+	*cap = grown;
+	return q;
+}
+
+uint32_t wv_hash_bytes(const void* p, size_t len, bool icase)
+{
+	const uint8_t* b = (const uint8_t*)p;
+	uint32_t h = 2166136261u;
+	for (size_t i = 0; i < len; i++)
+	{
+		h = (h ^ (uint32_t)(icase ? wv_ascii_lower(b[i]) : b[i])) * 16777619u;
+	}
+	return h;
+}
+
+static bool map_key_eq(const wv_map* m, const wv_map_slot* s, const void* key, size_t len, uint32_t hash)
+{
+	if (s->hash != hash || s->len != len)
+	{
+		return false;
+	}
+	if (!m->icase)
+	{
+		return memcmp(s->key, key, len) == 0;
+	}
+	const uint8_t* x = (const uint8_t*)s->key;
+	const uint8_t* y = (const uint8_t*)key;
+	for (size_t i = 0; i < len; i++)
+	{
+		if (wv_ascii_lower(x[i]) != wv_ascii_lower(y[i]))
+		{
+			return false;
+		}
+	}
+	return true;
+}
+
+void** wv_map_find(const wv_map* m, const void* key, size_t len)
+{
+	if (m->cap == 0)
+	{
+		return NULL;
+	}
+	uint32_t hash = wv_hash_bytes(key, len, m->icase);
+	for (uint32_t i = hash & (m->cap - 1);; i = (i + 1) & (m->cap - 1))
+	{
+		wv_map_slot* s = &m->slots[i];
+		if (s->key == NULL)
+		{
+			return NULL;
+		}
+		if (map_key_eq(m, s, key, len, hash))
+		{
+			return &s->value;
+		}
+	}
+}
+
+static bool map_rehash(wv_map* m, dd_arena* a, uint32_t cap)
+{
+	wv_map_slot* slots = (wv_map_slot*)dd_arena_array(a, cap, sizeof *slots, 8);
+	if (slots == NULL)
+	{
+		return false;
+	}
+	for (uint32_t i = 0; i < m->cap; i++)
+	{
+		wv_map_slot* s = &m->slots[i];
+		if (s->key == NULL)
+		{
+			continue;
+		}
+		uint32_t j = s->hash & (cap - 1);
+		while (slots[j].key != NULL)
+		{
+			j = (j + 1) & (cap - 1);
+		}
+		slots[j] = *s;
+	}
+	m->slots = slots;
+	m->cap = cap;
+	return true;
+}
+
+void** wv_map_put(wv_map* m, dd_arena* a, const void* key, size_t len)
+{
+	void** found = wv_map_find(m, key, len);
+	if (found != NULL)
+	{
+		return found;
+	}
+	if ((m->count + 1) * 10 > m->cap * 7 && !map_rehash(m, a, m->cap ? m->cap * 2 : 16))
+	{
+		return NULL;
+	}
+	char* copy = (char*)dd_arena_alloc_uninit(a, len + 1, 1);
+	if (copy == NULL)
+	{
+		return NULL;
+	}
+	if (len)
+	{
+		memcpy(copy, key, len);
+	}
+	copy[len] = 0;
+	uint32_t hash = wv_hash_bytes(key, len, m->icase);
+	uint32_t i = hash & (m->cap - 1);
+	while (m->slots[i].key != NULL)
+	{
+		i = (i + 1) & (m->cap - 1);
+	}
+	m->slots[i].key = copy;
+	m->slots[i].len = (uint32_t)len;
+	m->slots[i].hash = hash;
+	m->slots[i].value = NULL;
+	m->count++;
+	return &m->slots[i].value;
+}
+
+/* ---- Strings ----------------------------------------------------------------------------------------------- */
+
+const char* wv_strndup(dd_arena* a, const char* p, size_t n)
+{
+	char* s = (char*)dd_arena_alloc_uninit(a, n + 1, 1);
+	if (s == NULL)
+	{
+		return wv_empty;
+	}
+	if (n)
+	{
+		memcpy(s, p, n);
+	}
+	s[n] = 0;
+	return s;
+}
+
+const char* wv_concat(dd_arena* a, const char* x, const char* y)
+{
+	size_t nx = strlen(x);
+	size_t ny = strlen(y);
+	char* s = (char*)dd_arena_alloc_uninit(a, nx + ny + 1, 1);
+	if (s == NULL)
+	{
+		return wv_empty;
+	}
+	memcpy(s, x, nx);
+	memcpy(s + nx, y, ny + 1);
+	return s;
+}
+
+const char* wv_concat3(dd_arena* a, const char* x, const char* y, const char* z)
+{
+	wv_sb b;
+	wv_sb_init(&b, a);
+	wv_sb_adds(&b, x);
+	wv_sb_adds(&b, y);
+	wv_sb_adds(&b, z);
+	return wv_sb_str(&b);
+}
+
+static const char* vprintf_in(dd_arena* a, const char* fmt, va_list args)
+{
+	va_list measure;
+	va_copy(measure, args);
+	int n = vsnprintf(NULL, 0, fmt, measure);
+	va_end(measure);
+	if (n < 0)
+	{
+		return wv_empty;
+	}
+	char* s = (char*)dd_arena_alloc_uninit(a, (size_t)n + 1, 1);
+	if (s == NULL)
+	{
+		return wv_empty;
+	}
+	(void)vsnprintf(s, (size_t)n + 1, fmt, args);
+	return s;
+}
+
+const char* wv_printf(dd_arena* a, const char* fmt, ...)
+{
+	va_list args;
+	va_start(args, fmt);
+	const char* s = vprintf_in(a, fmt, args);
+	va_end(args);
+	return s;
+}
+
+void wv_sb_init(wv_sb* b, dd_arena* a)
+{
+	b->p = NULL;
+	b->len = 0;
+	b->cap = 0;
+	b->a = a;
+}
+
+static bool sb_reserve(wv_sb* b, size_t more)
+{
+	if (b->len + more + 1 <= b->cap)
+	{
+		return true;
+	}
+	size_t cap = b->cap ? b->cap : 32;
+	while (cap < b->len + more + 1)
+	{
+		cap *= 2;
+	}
+	char* p = (char*)dd_arena_grow(b->a, b->p, b->cap, cap, 1);
+	if (p == NULL)
+	{
+		return false;
+	}
+	b->p = p;
+	b->cap = cap;
+	return true;
+}
+
+void wv_sb_add(wv_sb* b, const char* p, size_t n)
+{
+	if (n == 0 || !sb_reserve(b, n))
+	{
+		return;
+	}
+	memcpy(b->p + b->len, p, n);
+	b->len += n;
+	b->p[b->len] = 0;
+}
+
+void wv_sb_addc(wv_sb* b, char c)
+{
+	wv_sb_add(b, &c, 1);
+}
+
+void wv_sb_addf(wv_sb* b, const char* fmt, ...)
+{
+	char small[256];
+	va_list args;
+	va_start(args, fmt);
+	va_list again;
+	va_copy(again, args);
+	int n = vsnprintf(small, sizeof small, fmt, args);
+	va_end(args);
+	if (n < 0)
+	{
+		va_end(again);
+		return;
+	}
+	if ((size_t)n < sizeof small)
+	{
+		wv_sb_add(b, small, (size_t)n);
+	}
+	else if (sb_reserve(b, (size_t)n))
+	{
+		(void)vsnprintf(b->p + b->len, (size_t)n + 1, fmt, again);
+		b->len += (size_t)n;
+	}
+	va_end(again);
+}
+
+void wv_sb_utf8(wv_sb* b, uint32_t ch)
+{
+	char out[4];
+	size_t n;
+	if (ch < 0x80)
+	{
+		out[0] = (char)ch;
+		n = 1;
+	}
+	else if (ch < 0x800)
+	{
+		out[0] = (char)(0xC0 | ch >> 6);
+		out[1] = (char)(0x80 | (ch & 0x3F));
+		n = 2;
+	}
+	else if (ch < 0x10000)
+	{
+		out[0] = (char)(0xE0 | ch >> 12);
+		out[1] = (char)(0x80 | (ch >> 6 & 0x3F));
+		out[2] = (char)(0x80 | (ch & 0x3F));
+		n = 3;
+	}
+	else
+	{
+		out[0] = (char)(0xF0 | ch >> 18);
+		out[1] = (char)(0x80 | (ch >> 12 & 0x3F));
+		out[2] = (char)(0x80 | (ch >> 6 & 0x3F));
+		out[3] = (char)(0x80 | (ch & 0x3F));
+		n = 4;
+	}
+	wv_sb_add(b, out, n);
+}
+
+const char* wv_sb_str(wv_sb* b)
+{
+	return b->p && !b->a->failed ? b->p : wv_empty;
+}
+
+int wv_nicmp(const char* l, const char* r, size_t count)
+{
+	for (size_t i = 0; i < count; ++i)
+	{
+		int left = wv_ascii_lower((unsigned char)l[i]);
+		int right = wv_ascii_lower((unsigned char)r[i]);
+		if (left != right)
+		{
+			return left - right;
+		}
+		if (left == 0)
+		{
+			return 0;
+		}
+	}
+	return 0;
+}
+
+int wv_icmp(const char* l, const char* r)
+{
+	if (l == r)
+	{
+		return 0;
+	}
+	if (l == NULL)
+	{
+		return 1;
+	}
+	if (r == NULL)
+	{
+		return -1;
+	}
+	for (;; ++l, ++r)
+	{
+		int left = wv_ascii_lower((unsigned char)*l);
+		int right = wv_ascii_lower((unsigned char)*r);
+		if (left != right)
+		{
+			return left - right;
+		}
+		if (left == 0)
+		{
+			return 0;
+		}
+	}
+}
+
+bool wv_ieq_n(const char* l, size_t n, const char* r)
+{
+	size_t rn = strlen(r);
+	return rn == n && (n == 0 || wv_nicmp(l, r, n) == 0);
+}
+
+bool wv_starts(const char* text, const char* with)
+{
+	while (*with != 0)
+	{
+		if (tolower((unsigned char)*text) != tolower((unsigned char)*with))
+		{
+			return false;
+		}
+		++text;
+		++with;
+	}
+	return true;
+}
+
+bool wv_ends_with(const char* text, const char* with)
+{
+	size_t n = strlen(text);
+	size_t w = strlen(with);
+	return n >= w && memcmp(text + n - w, with, w) == 0;
+}
+
+void wv_trim_view(const char** p, size_t* n)
+{
+	while (*n && wv_is_space_char((unsigned char)**p))
+	{
+		++*p;
+		--*n;
+	}
+	while (*n && wv_is_space_char((unsigned char)(*p)[*n - 1]))
+	{
+		--*n;
+	}
+}
+
+const char* wv_trim_n(dd_arena* a, const char* p, size_t n)
+{
+	wv_trim_view(&p, &n);
+	return wv_strndup(a, p, n);
+}
+
+const char* wv_trim(dd_arena* a, const char* s)
+{
+	return wv_trim_n(a, s, strlen(s));
+}
+
+const char* wv_trim_lower_n(dd_arena* a, const char* p, size_t n)
+{
+	wv_trim_view(&p, &n);
+	char* s = (char*)dd_arena_alloc_uninit(a, n + 1, 1);
+	if (s == NULL)
+	{
+		return wv_empty;
+	}
+	for (size_t i = 0; i < n; i++)
+	{
+		s[i] = (char)tolower((unsigned char)p[i]);
+	}
+	s[n] = 0;
+	return s;
+}
+
+const char* wv_trim_lower(dd_arena* a, const char* s)
+{
+	return wv_trim_lower_n(a, s, strlen(s));
+}
+
+const char* wv_lower(dd_arena* a, const char* s)
+{
+	size_t n = strlen(s);
+	char* r = (char*)dd_arena_alloc_uninit(a, n + 1, 1);
+	if (r == NULL)
+	{
+		return wv_empty;
+	}
+	for (size_t i = 0; i <= n; i++)
+	{
+		r[i] = (char)wv_ascii_lower((unsigned char)s[i]);
+	}
+	return r;
+}
+
+const char* wv_substr(dd_arena* a, const char* s, size_t from, size_t count)
+{
+	size_t n = strlen(s);
+	if (from >= n)
+	{
+		return wv_empty;
+	}
+	if (count == WV_NPOS || count > n - from)
+	{
+		count = n - from;
+	}
+	return wv_strndup(a, s + from, count);
+}
+
+size_t wv_find(const char* s, const char* what, size_t from)
+{
+	size_t n = strlen(s);
+	if (from > n)
+	{
+		return WV_NPOS;
+	}
+	const char* f = strstr(s + from, what);
+	return f ? (size_t)(f - s) : WV_NPOS;
+}
+
+size_t wv_find_c(const char* s, char c, size_t from)
+{
+	size_t n = strlen(s);
+	if (from >= n)
+	{
+		return WV_NPOS;
+	}
+	const char* f = memchr(s + from, c, n - from);
+	return f ? (size_t)(f - s) : WV_NPOS;
+}
+
+size_t wv_find_first_of(const char* s, const char* chars, size_t from)
+{
+	size_t n = strlen(s);
+	for (size_t i = from; i < n; i++)
+	{
+		if (strchr(chars, s[i]))
+		{
+			return i;
+		}
+	}
+	return WV_NPOS;
+}
+
+size_t wv_find_first_not_of(const char* s, const char* chars, size_t from)
+{
+	size_t n = strlen(s);
+	for (size_t i = from; i < n; i++)
+	{
+		if (!strchr(chars, s[i]))
+		{
+			return i;
+		}
+	}
+	return WV_NPOS;
+}
+
+size_t wv_find_last_of(const char* s, char c)
+{
+	const char* f = strrchr(s, c);
+	return f ? (size_t)(f - s) : WV_NPOS;
+}
+
+int wv_stoi(const char* s, int def)
+{
+	char* end = NULL;
+	long v = strtol(s, &end, 10);
+	return end != s ? (int)v : def;
+}
+
+long wv_stol(const char* s, int base, long def)
+{
+	char* end = NULL;
+	long v = strtol(s, &end, base);
+	return end != s ? v : def;
+}
+
+float wv_stof(const char* s, float def)
+{
+	char* end = NULL;
+	float v = strtof(s, &end);
+	return end != s ? v : def;
+}
+
+int wv_value_index_n(const char* val, size_t len, const char* strings, int def, char delim)
+{
+	int idx = 0;
+	const char* start = strings;
+	const char* strings_end = strings + strlen(strings);
+	while (start < strings_end)
+	{
+		const char* end = start;
+		while (*end && *end != delim)
+		{
+			end++;
+		}
+		size_t n = (size_t)(end - start);
+		if (n == len && (n == 0 || wv_nicmp(start, val, n) == 0))
+		{
+			return idx;
+		}
+		idx++;
+		if (end == strings_end)
+		{
+			break;
+		}
+		start = end + 1;
+	}
+	return def;
+}
+
+static bool one_of(char c, const char* chars)
+{
+	for (; *chars; chars++)
+	{
+		if (*chars == c)
+		{
+			return true;
+		}
+	}
+	return false;
+}
+
+/* A delimiter inside quotes or inside a parenthesised group never splits. CSS values rely on both:
+   `url(data:image/svg+xml;base64,..)` carries the declaration separator, and `margin: calc(1px + 2px) 0` the
+   value separator. */
+wv_strs wv_split(dd_arena* a, const char* s, const char* delims, const char* quotes)
+{
+	wv_strs out = {0};
+	if (s == NULL || s[0] == 0)
+	{
+		return out;
+	}
+	if (wv_find_first_not_of(s, delims, 0) == WV_NPOS)
+	{
+		WV_PUSH(a, &out, wv_strdup(a, s));
+		return out;
+	}
+	char quote = 0;
+	int depth = 0;
+	const char* start = s;
+	const char* p = s;
+	for (; *p; p++)
+	{
+		char c = *p;
+		if (quote)
+		{
+			if (c == quote)
+			{
+				quote = 0;
+			}
+			continue;
+		}
+		if (one_of(c, quotes))
+		{
+			quote = c;
+			continue;
+		}
+		if (c == '(')
+		{
+			++depth;
+		}
+		else if (c == ')' && depth)
+		{
+			--depth;
+		}
+		if (depth || !one_of(c, delims))
+		{
+			continue;
+		}
+		const char* q = start;
+		size_t n = (size_t)(p - start);
+		wv_trim_view(&q, &n);
+		if (n)
+		{
+			WV_PUSH(a, &out, wv_strndup(a, q, n));
+		}
+		start = p + 1;
+	}
+	const char* q = start;
+	size_t n = (size_t)(p - start);
+	wv_trim_view(&q, &n);
+	if (n)
+	{
+		WV_PUSH(a, &out, wv_strndup(a, q, n));
+	}
+	return out;
+}
+
+size_t wv_find_close_bracket(const char* s, size_t off, char open_b, char close_b)
+{
+	int cnt = 0;
+	size_t n = strlen(s);
+	for (size_t i = off; i < n; i++)
+	{
+		if (s[i] == open_b)
+		{
+			cnt++;
+		}
+		else if (s[i] == close_b)
+		{
+			cnt--;
+			if (!cnt)
+			{
+				return i;
+			}
+		}
+	}
+	return WV_NPOS;
+}
+
+const char* wv_make_url(dd_arena* a, const char* url, const char* base)
+{
+	const wv_host* h = g_host;
+	if (h == NULL || h->resolve_url == NULL)
+	{
+		return url;
+	}
+	dd_string r = h->resolve_url(h->ctx, wv_s(base), wv_s(url), a);
+	return r.p ? (const char*)r.p : url;
+}
+
+void wv_transform_text(char* text, wv_text_transform tt)
+{
+	if (text == NULL || text[0] == 0)
+	{
+		return;
+	}
+	switch (tt)
+	{
+	case WV_TEXT_TRANSFORM_CAPITALIZE: text[0] = (char)toupper((unsigned char)text[0]); break;
+	case WV_TEXT_TRANSFORM_UPPERCASE:
+		for (char* c = text; *c; c++)
+		{
+			*c = (char)toupper((unsigned char)*c);
+		}
+		break;
+	case WV_TEXT_TRANSFORM_LOWERCASE:
+		for (char* c = text; *c; c++)
+		{
+			*c = (char)tolower((unsigned char)*c);
+		}
+		break;
+	case WV_TEXT_TRANSFORM_NONE: break;
+	}
+}
+
+/* ---- Lengths and calc() ------------------------------------------------------------------------------------ */
+
+int wv_length_calc_percent(const wv_length* l, int width)
+{
+	if (l->calc)
+	{
+		return (int)((double)l->calc_percent / 100.0 * width + (double)l->calc_fixed);
+	}
+	if (!wv_length_is_predefined(l))
+	{
+		if (l->units == WV_CSS_UNITS_PERCENTAGE)
+		{
+			return (int)((double)width * (double)l->value / 100.0);
+		}
+		return (int)wv_length_val(l);
+	}
+	return 0;
+}
+
+bool wv_length_eq(const wv_length* a, const wv_length* b)
+{
+	if (a->predefined != b->predefined || a->calc != b->calc)
+	{
+		return false;
+	}
+	if (a->calc)
+	{
+		return a->calc_percent == b->calc_percent && a->calc_fixed == b->calc_fixed && a->calc_em == b->calc_em &&
+		       a->calc_rem == b->calc_rem && a->calc_vw == b->calc_vw && a->calc_vh == b->calc_vh;
+	}
+	if (a->predefined)
+	{
+		return a->predef_value == b->predef_value;
+	}
+	return a->value == b->value && a->units == b->units;
+}
+
+void wv_length_resolve_calc(wv_length* l, float font_size, float root_font_size, float vw, float vh)
+{
+	if (!l->calc)
+	{
+		return;
+	}
+	l->calc_fixed += l->calc_em * (font_size - 16.0f) + l->calc_rem * (root_font_size - 16.0f) +
+	                 l->calc_vw * vw / 100.0f + l->calc_vh * vh / 100.0f;
+	l->calc_em = l->calc_rem = l->calc_vw = l->calc_vh = 0;
+}
+
+float wv_resolve_term_to_px(float value, wv_css_units units)
+{
+	switch (units)
+	{
+	case WV_CSS_UNITS_EM: return value * 16.0f;
+	case WV_CSS_UNITS_REM: return value * 16.0f;
+	case WV_CSS_UNITS_EX: return value * 8.0f;
+	case WV_CSS_UNITS_PT: return value * 96.0f / 72.0f;
+	case WV_CSS_UNITS_PC: return value * 16.0f;
+	case WV_CSS_UNITS_IN: return value * 96.0f;
+	case WV_CSS_UNITS_CM: return value * 96.0f / 2.54f;
+	case WV_CSS_UNITS_MM: return value * 96.0f / 25.4f;
+	case WV_CSS_UNITS_VW:
+	case WV_CSS_UNITS_VH: return 0;
+	case WV_CSS_UNITS_NONE:
+	case WV_CSS_UNITS_PERCENTAGE:
+	case WV_CSS_UNITS_PX:
+	case WV_CSS_UNITS_DPI:
+	case WV_CSS_UNITS_DPCM:
+	case WV_CSS_UNITS_VMIN:
+	case WV_CSS_UNITS_VMAX: return value;
+	}
+	return value;
+}
+
+void wv_length_from_string(wv_length* l, const char* str, const char* predefs, int def)
+{
+	size_t len = strlen(str);
+	if (len > 5 && strncmp(str, "calc", 4) == 0)
+	{
+		wv_length_parse_calc(l, str);
+		return;
+	}
+	int predef = wv_value_index_n(str, len, predefs ? predefs : "", -1, ';');
+	if (predef >= 0)
+	{
+		l->predefined = true;
+		l->predef_value = predef;
+		return;
+	}
+	l->predefined = false;
+	size_t num = 0;
+	while (num < len && (isdigit((unsigned char)str[num]) || str[num] == '.' || str[num] == '+' || str[num] == '-'))
+	{
+		num++;
+	}
+	if (num)
+	{
+		char buf[64];
+		size_t n = num < sizeof buf - 1 ? num : sizeof buf - 1;
+		memcpy(buf, str, n);
+		buf[n] = 0;
+		char* end = NULL;
+		float v = strtof(buf, &end);
+		if (end != buf)
+		{
+			l->value = v;
+			l->units = num == len ? WV_CSS_UNITS_NONE
+			                      : (wv_css_units)wv_value_index_n(str + num, len - num, WV_CSS_UNITS_STRINGS,
+			                                                       WV_CSS_UNITS_NONE, ';');
+			return;
+		}
+	}
+	l->predefined = true;
+	l->predef_value = def;
+}
+
+/* A calc() value as a sum of terms, each in its own unit: a length mixes them freely, and only resolve_calc knows
+   what an em or a vw is. */
+typedef struct calc_sum
+{
+	float number;
+	float percent;
+	float px;
+	float em;
+	float rem;
+	float vw;
+	float vh;
+	/* Holds a length or a percentage, not only a number. */
+	bool dimension;
+} calc_sum;
+
+static void calc_add(calc_sum* s, const calc_sum* o, float sign)
+{
+	s->number += sign * o->number;
+	s->percent += sign * o->percent;
+	s->px += sign * o->px;
+	s->em += sign * o->em;
+	s->rem += sign * o->rem;
+	s->vw += sign * o->vw;
+	s->vh += sign * o->vh;
+	s->dimension = s->dimension || o->dimension;
+}
+
+static void calc_scale(calc_sum* s, float f)
+{
+	s->number *= f;
+	s->percent *= f;
+	s->px *= f;
+	s->em *= f;
+	s->rem *= f;
+	s->vw *= f;
+	s->vh *= f;
+}
+
+typedef struct calc_reader
+{
+	const char* text;
+	size_t len;
+	size_t pos;
+	int depth;
+} calc_reader;
+
+static void calc_skip(calc_reader* r)
+{
+	while (r->pos < r->len && isspace((unsigned char)r->text[r->pos]))
+	{
+		++r->pos;
+	}
+}
+
+static bool calc_sum_read(calc_reader* r, calc_sum* out);
+
+static bool calc_factor(calc_reader* r, calc_sum* out)
+{
+	calc_skip(r);
+	if (r->pos >= r->len)
+	{
+		return false;
+	}
+	if (r->text[r->pos] == '(' || (r->len - r->pos >= 5 && wv_nicmp(r->text + r->pos, "calc(", 5) == 0))
+	{
+		if (r->depth > 64)
+		{
+			return false;
+		}
+		while (r->text[r->pos] != '(')
+		{
+			r->pos++;
+		}
+		r->pos++;
+		r->depth++;
+		bool ok = calc_sum_read(r, out);
+		r->depth--;
+		if (!ok)
+		{
+			return false;
+		}
+		calc_skip(r);
+		if (r->pos >= r->len || r->text[r->pos] != ')')
+		{
+			return false;
+		}
+		++r->pos;
+		return true;
+	}
+
+	size_t start = r->pos;
+	if (r->text[r->pos] == '+' || r->text[r->pos] == '-')
+	{
+		++r->pos;
+	}
+	while (r->pos < r->len && (isdigit((unsigned char)r->text[r->pos]) || r->text[r->pos] == '.'))
+	{
+		++r->pos;
+	}
+	char number[64];
+	size_t n = r->pos - start < sizeof number - 1 ? r->pos - start : sizeof number - 1;
+	memcpy(number, r->text + start, n);
+	number[n] = 0;
+	char* end = NULL;
+	float value = strtof(number, &end);
+	if (end == number)
+	{
+		return false;
+	}
+
+	size_t unit_start = r->pos;
+	while (r->pos < r->len && (isalpha((unsigned char)r->text[r->pos]) || r->text[r->pos] == '%'))
+	{
+		++r->pos;
+	}
+	const char* unit = r->text + unit_start;
+	size_t unit_len = r->pos - unit_start;
+
+	memset(out, 0, sizeof *out);
+	out->dimension = unit_len != 0;
+	if (unit_len == 0)
+	{
+		out->number = value;
+	}
+	else if (unit_len == 1 && unit[0] == '%')
+	{
+		out->percent = value;
+	}
+	else
+	{
+		wv_css_units u = (wv_css_units)wv_value_index_n(unit, unit_len, WV_CSS_UNITS_STRINGS, WV_CSS_UNITS_NONE, ';');
+		switch (u)
+		{
+		case WV_CSS_UNITS_EM: out->em = value; break;
+		case WV_CSS_UNITS_REM: out->rem = value; break;
+		case WV_CSS_UNITS_VW: out->vw = value; break;
+		case WV_CSS_UNITS_VH: out->vh = value; break;
+		case WV_CSS_UNITS_VMIN:
+		case WV_CSS_UNITS_VMAX: out->vw = value; break;
+		case WV_CSS_UNITS_NONE: return false;
+		case WV_CSS_UNITS_PERCENTAGE:
+		case WV_CSS_UNITS_IN:
+		case WV_CSS_UNITS_CM:
+		case WV_CSS_UNITS_MM:
+		case WV_CSS_UNITS_EX:
+		case WV_CSS_UNITS_PT:
+		case WV_CSS_UNITS_PC:
+		case WV_CSS_UNITS_PX:
+		case WV_CSS_UNITS_DPI:
+		case WV_CSS_UNITS_DPCM: out->px = wv_resolve_term_to_px(value, u); break;
+		}
+	}
+	return true;
+}
+
+static bool calc_product(calc_reader* r, calc_sum* out)
+{
+	if (!calc_factor(r, out))
+	{
+		return false;
+	}
+	for (;;)
+	{
+		calc_skip(r);
+		if (r->pos >= r->len || (r->text[r->pos] != '*' && r->text[r->pos] != '/'))
+		{
+			return true;
+		}
+		bool divide = r->text[r->pos++] == '/';
+		calc_sum right;
+		if (!calc_factor(r, &right))
+		{
+			return false;
+		}
+		/* One side of a product is a plain number, and a divisor always is. */
+		if (divide)
+		{
+			if (right.dimension || right.number == 0)
+			{
+				return false;
+			}
+			calc_scale(out, 1.0f / right.number);
+		}
+		else if (!right.dimension)
+		{
+			calc_scale(out, right.number);
+		}
+		else if (!out->dimension)
+		{
+			calc_scale(&right, out->number);
+			*out = right;
+		}
+		else
+		{
+			return false;
+		}
+	}
+}
+
+static bool calc_sum_read(calc_reader* r, calc_sum* out)
+{
+	if (!calc_product(r, out))
+	{
+		return false;
+	}
+	for (;;)
+	{
+		calc_skip(r);
+		if (r->pos >= r->len || (r->text[r->pos] != '+' && r->text[r->pos] != '-'))
+		{
+			return true;
+		}
+		float sign = r->text[r->pos++] == '-' ? -1.0f : 1.0f;
+		calc_sum right;
+		if (!calc_product(r, &right))
+		{
+			return false;
+		}
+		calc_add(out, &right, sign);
+	}
+}
+
+bool wv_length_parse_calc(wv_length* l, const char* str)
+{
+	l->calc = true;
+	l->predefined = true;
+	l->calc_percent = 0;
+	l->calc_fixed = 0;
+	l->calc_em = l->calc_rem = l->calc_vw = l->calc_vh = 0;
+
+	size_t open = wv_find_c(str, '(', 0);
+	if (open == WV_NPOS)
+	{
+		return false;
+	}
+	size_t close = wv_find_close_bracket(str, open, '(', ')');
+	if (close == WV_NPOS)
+	{
+		return false;
+	}
+	calc_reader r = {str + open + 1, close - open - 1, 0, 0};
+	calc_sum value = {0};
+	if (!calc_sum_read(&r, &value))
+	{
+		return false;
+	}
+	calc_skip(&r);
+	if (r.pos < r.len)
+	{
+		return false;
+	}
+	/* A bare number in a length context is pixels. */
+	l->calc_percent = value.percent;
+	l->calc_fixed = value.px + value.number + (value.em + value.rem) * 16.0f;
+	l->calc_em = value.em;
+	l->calc_rem = value.rem;
+	l->calc_vw = value.vw;
+	l->calc_vh = value.vh;
+	return true;
+}
+
+/* ---- Colours ----------------------------------------------------------------------------------------------- */
+
+typedef struct def_color
+{
+	const char* name;
+	const char* rgb;
+} def_color;
+
+static const def_color g_def_colors[] = {
+	{"transparent", "rgba(0, 0, 0, 0)"},
+	{"AliceBlue", "#F0F8FF"},
+	{"AntiqueWhite", "#FAEBD7"},
+	{"Aqua", "#00FFFF"},
+	{"Aquamarine", "#7FFFD4"},
+	{"Azure", "#F0FFFF"},
+	{"Beige", "#F5F5DC"},
+	{"Bisque", "#FFE4C4"},
+	{"Black", "#000000"},
+	{"BlanchedAlmond", "#FFEBCD"},
+	{"Blue", "#0000FF"},
+	{"BlueViolet", "#8A2BE2"},
+	{"Brown", "#A52A2A"},
+	{"BurlyWood", "#DEB887"},
+	{"CadetBlue", "#5F9EA0"},
+	{"Chartreuse", "#7FFF00"},
+	{"Chocolate", "#D2691E"},
+	{"Coral", "#FF7F50"},
+	{"CornflowerBlue", "#6495ED"},
+	{"Cornsilk", "#FFF8DC"},
+	{"Crimson", "#DC143C"},
+	{"Cyan", "#00FFFF"},
+	{"DarkBlue", "#00008B"},
+	{"DarkCyan", "#008B8B"},
+	{"DarkGoldenRod", "#B8860B"},
+	{"DarkGray", "#A9A9A9"},
+	{"DarkGrey", "#A9A9A9"},
+	{"DarkGreen", "#006400"},
+	{"DarkKhaki", "#BDB76B"},
+	{"DarkMagenta", "#8B008B"},
+	{"DarkOliveGreen", "#556B2F"},
+	{"Darkorange", "#FF8C00"},
+	{"DarkOrchid", "#9932CC"},
+	{"DarkRed", "#8B0000"},
+	{"DarkSalmon", "#E9967A"},
+	{"DarkSeaGreen", "#8FBC8F"},
+	{"DarkSlateBlue", "#483D8B"},
+	{"DarkSlateGray", "#2F4F4F"},
+	{"DarkSlateGrey", "#2F4F4F"},
+	{"DarkTurquoise", "#00CED1"},
+	{"DarkViolet", "#9400D3"},
+	{"DeepPink", "#FF1493"},
+	{"DeepSkyBlue", "#00BFFF"},
+	{"DimGray", "#696969"},
+	{"DimGrey", "#696969"},
+	{"DodgerBlue", "#1E90FF"},
+	{"FireBrick", "#B22222"},
+	{"FloralWhite", "#FFFAF0"},
+	{"ForestGreen", "#228B22"},
+	{"Fuchsia", "#FF00FF"},
+	{"Gainsboro", "#DCDCDC"},
+	{"GhostWhite", "#F8F8FF"},
+	{"Gold", "#FFD700"},
+	{"GoldenRod", "#DAA520"},
+	{"Gray", "#808080"},
+	{"Grey", "#808080"},
+	{"Green", "#008000"},
+	{"GreenYellow", "#ADFF2F"},
+	{"HoneyDew", "#F0FFF0"},
+	{"HotPink", "#FF69B4"},
+	{"Ivory", "#FFFFF0"},
+	{"Khaki", "#F0E68C"},
+	{"Lavender", "#E6E6FA"},
+	{"LavenderBlush", "#FFF0F5"},
+	{"LawnGreen", "#7CFC00"},
+	{"LemonChiffon", "#FFFACD"},
+	{"LightBlue", "#ADD8E6"},
+	{"LightCoral", "#F08080"},
+	{"LightCyan", "#E0FFFF"},
+	{"LightGoldenRodYellow", "#FAFAD2"},
+	{"LightGray", "#D3D3D3"},
+	{"LightGrey", "#D3D3D3"},
+	{"LightGreen", "#90EE90"},
+	{"LightPink", "#FFB6C1"},
+	{"LightSalmon", "#FFA07A"},
+	{"LightSeaGreen", "#20B2AA"},
+	{"LightSkyBlue", "#87CEFA"},
+	{"LightSlateGray", "#778899"},
+	{"LightSlateGrey", "#778899"},
+	{"LightSteelBlue", "#B0C4DE"},
+	{"LightYellow", "#FFFFE0"},
+	{"Lime", "#00FF00"},
+	{"LimeGreen", "#32CD32"},
+	{"Linen", "#FAF0E6"},
+	{"Magenta", "#FF00FF"},
+	{"Maroon", "#800000"},
+	{"MediumAquaMarine", "#66CDAA"},
+	{"MediumBlue", "#0000CD"},
+	{"MediumOrchid", "#BA55D3"},
+	{"MediumPurple", "#9370D8"},
+	{"MediumSeaGreen", "#3CB371"},
+	{"MediumSlateBlue", "#7B68EE"},
+	{"MediumSpringGreen", "#00FA9A"},
+	{"MediumTurquoise", "#48D1CC"},
+	{"MediumVioletRed", "#C71585"},
+	{"MidnightBlue", "#191970"},
+	{"MintCream", "#F5FFFA"},
+	{"MistyRose", "#FFE4E1"},
+	{"Moccasin", "#FFE4B5"},
+	{"NavajoWhite", "#FFDEAD"},
+	{"Navy", "#000080"},
+	{"OldLace", "#FDF5E6"},
+	{"Olive", "#808000"},
+	{"OliveDrab", "#6B8E23"},
+	{"Orange", "#FFA500"},
+	{"OrangeRed", "#FF4500"},
+	{"Orchid", "#DA70D6"},
+	{"PaleGoldenRod", "#EEE8AA"},
+	{"PaleGreen", "#98FB98"},
+	{"PaleTurquoise", "#AFEEEE"},
+	{"PaleVioletRed", "#D87093"},
+	{"PapayaWhip", "#FFEFD5"},
+	{"PeachPuff", "#FFDAB9"},
+	{"Peru", "#CD853F"},
+	{"Pink", "#FFC0CB"},
+	{"Plum", "#DDA0DD"},
+	{"PowderBlue", "#B0E0E6"},
+	{"Purple", "#800080"},
+	{"Red", "#FF0000"},
+	{"RosyBrown", "#BC8F8F"},
+	{"RoyalBlue", "#4169E1"},
+	{"SaddleBrown", "#8B4513"},
+	{"Salmon", "#FA8072"},
+	{"SandyBrown", "#F4A460"},
+	{"SeaGreen", "#2E8B57"},
+	{"SeaShell", "#FFF5EE"},
+	{"Sienna", "#A0522D"},
+	{"Silver", "#C0C0C0"},
+	{"SkyBlue", "#87CEEB"},
+	{"SlateBlue", "#6A5ACD"},
+	{"SlateGray", "#708090"},
+	{"SlateGrey", "#708090"},
+	{"Snow", "#FFFAFA"},
+	{"SpringGreen", "#00FF7F"},
+	{"SteelBlue", "#4682B4"},
+	{"Tan", "#D2B48C"},
+	{"Teal", "#008080"},
+	{"Thistle", "#D8BFD8"},
+	{"Tomato", "#FF6347"},
+	{"Turquoise", "#40E0D0"},
+	{"Violet", "#EE82EE"},
+	{"Wheat", "#F5DEB3"},
+	{"White", "#FFFFFF"},
+	{"WhiteSmoke", "#F5F5F5"},
+	{"Yellow", "#FFFF00"},
+	{"YellowGreen", "#9ACD32"},
+};
+
+static bool can_parse(const char* s)
+{
+	return s != NULL && (s[0] == '#' || wv_nicmp(s, "rgb", 3) == 0 || wv_nicmp(s, "hsl", 3) == 0);
+}
+
+static int clamp_byte(int v)
+{
+	return wv_clamp(v, 0, 255);
+}
+
+/* The tokens between ( and the last ), split on delims, written into a fixed table: no arena is needed. */
+static int color_tokens(const char* s, const char* delims, char tokens[4][32])
+{
+	const char* open = strchr(s, '(');
+	const char* from = open ? open + 1 : s;
+	const char* close = strrchr(from, ')');
+	const char* to = close ? close : from + strlen(from);
+	int count = 0;
+	const char* p = from;
+	while (p < to && count < 4)
+	{
+		while (p < to && one_of(*p, delims))
+		{
+			p++;
+		}
+		const char* start = p;
+		while (p < to && !one_of(*p, delims))
+		{
+			p++;
+		}
+		if (p > start)
+		{
+			size_t n = (size_t)(p - start);
+			if (n > 31)
+			{
+				n = 31;
+			}
+			memcpy(tokens[count], start, n);
+			tokens[count][n] = 0;
+			count++;
+		}
+	}
+	return count;
+}
+
+static bool ends_percent(const char* tok)
+{
+	size_t n = strlen(tok);
+	return n && tok[n - 1] == '%';
+}
+
+static uint8_t parse_alpha(const char* tok)
+{
+	float a = strtof(tok, NULL);
+	if (ends_percent(tok))
+	{
+		return (uint8_t)clamp_byte((int)(a * 255.0f / 100.0f));
+	}
+	return (uint8_t)clamp_byte((int)(a * 255.0f));
+}
+
+static float hue2rgb(float p, float q, float t)
+{
+	if (t < 0.0f)
+	{
+		t += 1.0f;
+	}
+	if (t > 1.0f)
+	{
+		t -= 1.0f;
+	}
+	if (t < 1.0f / 6.0f)
+	{
+		return p + (q - p) * 6.0f * t;
+	}
+	if (t < 1.0f / 2.0f)
+	{
+		return q;
+	}
+	if (t < 2.0f / 3.0f)
+	{
+		return p + (q - p) * (2.0f / 3.0f - t) * 6.0f;
+	}
+	return p;
+}
+
+static wv_color parse_rgb(const char* str)
+{
+	wv_color result = wv_rgba(0, 0, 0, 255);
+	if (str[0] == '#')
+	{
+		char red[3] = {0};
+		char green[3] = {0};
+		char blue[3] = {0};
+		char alpha[3] = {0};
+		size_t len = strlen(str + 1);
+		if (len == 3 || len == 4)
+		{
+			red[0] = red[1] = str[1];
+			green[0] = green[1] = str[2];
+			blue[0] = blue[1] = str[3];
+			if (len == 4)
+			{
+				alpha[0] = alpha[1] = str[4];
+			}
+		}
+		else if (len == 6 || len == 8)
+		{
+			red[0] = str[1];
+			red[1] = str[2];
+			green[0] = str[3];
+			green[1] = str[4];
+			blue[0] = str[5];
+			blue[1] = str[6];
+			if (len == 8)
+			{
+				alpha[0] = str[7];
+				alpha[1] = str[8];
+			}
+		}
+		result.red = (uint8_t)wv_stol(red, 16, 0);
+		result.green = (uint8_t)wv_stol(green, 16, 0);
+		result.blue = (uint8_t)wv_stol(blue, 16, 0);
+		if (alpha[0])
+		{
+			result.alpha = (uint8_t)wv_stol(alpha, 16, 0);
+		}
+	}
+	else if (!wv_nicmp(str, "rgb", 3))
+	{
+		char tokens[4][32];
+		int count = color_tokens(str, ", \t/", tokens);
+		uint8_t* channels[3] = {&result.red, &result.green, &result.blue};
+		for (int i = 0; i < count && i < 3; i++)
+		{
+			if (ends_percent(tokens[i]))
+			{
+				*channels[i] = (uint8_t)clamp_byte((int)(strtof(tokens[i], NULL) * 255.0f / 100.0f));
+			}
+			else
+			{
+				*channels[i] = (uint8_t)clamp_byte(wv_stoi(tokens[i], 0));
+			}
+		}
+		if (count >= 4)
+		{
+			result.alpha = parse_alpha(tokens[3]);
+		}
+	}
+	else if (!wv_nicmp(str, "hsl", 3))
+	{
+		char tokens[4][32];
+		int count = color_tokens(str, ", \t", tokens);
+		if (count >= 3)
+		{
+			float h = strtof(tokens[0], NULL);
+			float sat = strtof(tokens[1], NULL) / 100.0f;
+			float lit = strtof(tokens[2], NULL) / 100.0f;
+			h = fmodf(h, 360.0f);
+			if (h < 0)
+			{
+				h += 360.0f;
+			}
+			sat = sat < 0 ? 0 : sat > 1 ? 1 : sat;
+			lit = lit < 0 ? 0 : lit > 1 ? 1 : lit;
+			if (sat == 0.0f)
+			{
+				result.red = result.green = result.blue = (uint8_t)(lit * 255.0f);
+			}
+			else
+			{
+				float q = lit < 0.5f ? lit * (1.0f + sat) : lit + sat - lit * sat;
+				float p = 2.0f * lit - q;
+				float hn = h / 360.0f;
+				result.red = (uint8_t)(hue2rgb(p, q, hn + 1.0f / 3.0f) * 255.0f);
+				result.green = (uint8_t)(hue2rgb(p, q, hn) * 255.0f);
+				result.blue = (uint8_t)(hue2rgb(p, q, hn - 1.0f / 3.0f) * 255.0f);
+			}
+			if (count >= 4)
+			{
+				result.alpha = parse_alpha(tokens[3]);
+			}
+		}
+	}
+	return result;
+}
+
+static const def_color* named_color(const char* str)
+{
+	for (size_t i = 0; i < sizeof g_def_colors / sizeof g_def_colors[0]; i++)
+	{
+		if (wv_icmp(g_def_colors[i].name, str) == 0)
+		{
+			return &g_def_colors[i];
+		}
+	}
+	return NULL;
+}
+
+wv_color wv_color_from_string(const char* str)
+{
+	if (str == NULL)
+	{
+		return wv_rgba(0, 0, 0, 255);
+	}
+	if (can_parse(str))
+	{
+		return parse_rgb(str);
+	}
+	const def_color* named = named_color(str);
+	return named ? parse_rgb(named->rgb) : wv_rgba(0, 0, 0, 255);
+}
+
+bool wv_is_color(const char* str)
+{
+	return can_parse(str) || (str != NULL && named_color(str) != NULL);
+}
+
+/* ---- Charsets ---------------------------------------------------------------------------------------------- */
+
+static bool is_valid_utf8(const uint8_t* s, size_t len)
+{
+	size_t i = 0;
+	while (i < len)
+	{
+		uint8_t b = s[i];
+		size_t n;
+		if (b < 0x80)
+		{
+			n = 1;
+		}
+		else if ((b & 0xE0) == 0xC0 && b >= 0xC2)
+		{
+			n = 2;
+		}
+		else if ((b & 0xF0) == 0xE0)
+		{
+			n = 3;
+		}
+		else if ((b & 0xF8) == 0xF0 && b <= 0xF4)
+		{
+			n = 4;
+		}
+		else
+		{
+			return false;
+		}
+		if (i + n > len)
+		{
+			return false;
+		}
+		for (size_t k = 1; k < n; ++k)
+		{
+			if ((s[i + k] & 0xC0) != 0x80)
+			{
+				return false;
+			}
+		}
+		i += n;
+	}
+	return true;
+}
+
+/* Through the host, which may not know the label. */
+static bool transcode(dd_string bytes, const char* charset, size_t charset_len, dd_arena* out, dd_string* result)
+{
+	const wv_host* h = g_host;
+	return h && h->transcode_to_utf8 &&
+	       h->transcode_to_utf8(h->ctx, bytes, dd_string_make((const uint8_t*)charset, charset_len), out, result);
+}
+
+/* The value of a `charset=` parameter in a Content-Type header or a <meta http-equiv> content attribute. */
+static dd_string charset_param(const char* text, size_t len)
+{
+	for (size_t i = 0; i + 8 <= len; ++i)
+	{
+		if (wv_nicmp(text + i, "charset", 7) != 0)
+		{
+			continue;
+		}
+		size_t p = i + 7;
+		while (p < len && (text[p] == ' ' || text[p] == '\t'))
+		{
+			++p;
+		}
+		if (p >= len || text[p] != '=')
+		{
+			continue;
+		}
+		++p;
+		while (p < len && (text[p] == ' ' || text[p] == '\t'))
+		{
+			++p;
+		}
+		char quote = 0;
+		if (p < len && (text[p] == '"' || text[p] == '\''))
+		{
+			quote = text[p++];
+		}
+		size_t start = p;
+		while (p < len)
+		{
+			char c = text[p];
+			if (quote ? c == quote : c == ';' || c == ' ' || c == '\t' || c == '"' || c == '\'' || c == '>')
+			{
+				break;
+			}
+			++p;
+		}
+		return dd_string_make((const uint8_t*)text + start, p - start);
+	}
+	return dd_string_make(NULL, 0);
+}
+
+/* <meta charset=..> or <meta http-equiv=content-type content=..> in the leading bytes, as HTML prescribes. */
+static dd_string sniff_meta_charset(const char* bytes, size_t len)
+{
+	size_t head = len < 1024 ? len : 1024;
+	for (size_t i = 0; i + 6 < head; ++i)
+	{
+		if (bytes[i] != '<' || wv_nicmp(bytes + i + 1, "meta", 4) != 0)
+		{
+			continue;
+		}
+		size_t end = i;
+		while (end < head && bytes[end] != '>')
+		{
+			end++;
+		}
+		dd_string cs = charset_param(bytes + i, end - i);
+		if (cs.len)
+		{
+			return cs;
+		}
+		i = end;
+	}
+	return dd_string_make(NULL, 0);
+}
+
+static dd_string copy_bytes(dd_arena* out, const uint8_t* p, size_t n)
+{
+	return dd_arena_string(out, dd_string_make(p, n));
+}
+
+dd_string wv_decode_to_utf8(dd_string bytes, dd_string content_type, dd_arena* out)
+{
+	const uint8_t* b = bytes.p;
+	size_t n = bytes.len;
+	dd_string decoded;
+	/* 1. A byte-order mark wins over everything else. */
+	if (n >= 3 && memcmp(b, "\xEF\xBB\xBF", 3) == 0)
+	{
+		return copy_bytes(out, b + 3, n - 3);
+	}
+	if (n >= 2)
+	{
+		dd_string rest = dd_string_make(b + 2, n - 2);
+		if (b[0] == 0xFF && b[1] == 0xFE && transcode(rest, "utf-16le", 8, out, &decoded))
+		{
+			return decoded;
+		}
+		if (b[0] == 0xFE && b[1] == 0xFF && transcode(rest, "utf-16be", 8, out, &decoded))
+		{
+			return decoded;
+		}
+	}
+	/* 2. The transport's charset, then the document's own declaration. */
+	dd_string charset = charset_param((const char*)content_type.p, content_type.len);
+	if (charset.len == 0)
+	{
+		charset = sniff_meta_charset((const char*)b, n);
+	}
+	if (charset.len && transcode(bytes, (const char*)charset.p, charset.len, out, &decoded))
+	{
+		return decoded;
+	}
+	/* 3. Nothing usable declared: the bytes if they are UTF-8, else the de-facto legacy default. */
+	if (is_valid_utf8(b, n))
+	{
+		return copy_bytes(out, b, n);
+	}
+	if (transcode(bytes, "windows-1252", 12, out, &decoded))
+	{
+		return decoded;
+	}
+	return copy_bytes(out, b, n);
+}
