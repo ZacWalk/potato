@@ -1599,7 +1599,7 @@ static void decode_task(void* ctx, dd_view_u8 payload)
    stopped or full - the job is made ready undecoded, and the UI thread decodes it as it answers it. */
 static void begin_decode(uint64_t ticket)
 {
-	if (sys_queue_post(&g_host.decode_queue, decode_task, NULL, dd_view_of(&ticket, sizeof ticket), NULL) == DD_OK)
+	if (sys_queue_post(&g_host.decode_queue, decode_task, NULL, dd_view_of(&ticket, sizeof ticket)) == DD_OK)
 	{
 		return;
 	}

@@ -43,6 +43,7 @@ enum
 	PT_SEC_HISTORY_PAGES = 1,
 	PT_SEC_ZOOM_CURRENT = 2,
 	PT_SEC_FULL_SCREEN = 3,
+	PT_SEC_NAVIGATION = 4,
 
 	PT_POST_RESOURCE = 1,
 	PT_POST_PAGE_HEADERS = 2,
@@ -115,6 +116,7 @@ enum
 	PT_ID_FIND_PREV = 23,
 	PT_ID_FIND_NEXT = 24,
 	PT_ID_FIND_CLOSE = 25,
+	PT_ID_FIND_TOTAL = 26,
 
 	PT_ID_PAGE_ROOT = 30,
 	PT_ID_PAGE_CANVAS = 31
@@ -244,6 +246,8 @@ typedef struct pt_find_view
 	uint8_t find_undo[2048];
 	ui_label_state count;
 	char count_buf[32];
+	ui_label_state total;
+	char total_buf[24];
 	ui_button_state prev;
 	ui_button_state next;
 	ui_button_state close;

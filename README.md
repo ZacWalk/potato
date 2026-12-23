@@ -27,8 +27,9 @@ A reusable engine and the browser that drives it, with no third-party HTML or CS
 ## Menu and keys
 
 The centred toolbar has navigation buttons to the left of the address field and the `...` menu directly to its
-right. The field shrinks in narrow windows and stops growing in wide ones. Page titles appear in history and in the
-system window title, not in the toolbar.
+right. As the field shrinks, Home, Forward and Refresh move into the menu in that order. Back stays beside the
+address. The find field shrinks before its match count switches to the total alone. Page titles appear in history
+and in the system window title, not in the toolbar.
 
 Open the main menu with `...` or `Alt+F` on Windows and Linux. On macOS the system menu bar also offers these commands:
 

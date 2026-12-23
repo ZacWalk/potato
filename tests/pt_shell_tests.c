@@ -515,6 +515,26 @@ static void test_find_in_page(dd_test* t)
 	DD_EXPECT_EQ_U64(t, 3, pt_app()->page.matches.count);
 	DD_EXPECT_STR(t, "1/3", dd_string_cstr(pt_app()->find_view.count_buf));
 
+	const pt_find_view* find = &pt_app()->find_view;
+	const float full_width = find->edit.control.bounds.width;
+	ui_window_resize(u.w, (ld_size){400, 600}, 1.0f);
+	tui_frame(&u);
+	DD_EXPECT(t, find->edit.control.bounds.width < full_width && (find->count.control.live & UI_SHOWN) != 0);
+	ui_window_resize(u.w, (ld_size){320, 600}, 1.0f);
+	tui_frame(&u);
+	DD_EXPECT(t, (find->total.control.live & UI_SHOWN) != 0 && (find->count.control.live & UI_SHOWN) == 0);
+	DD_EXPECT_STR(t, "3", dd_string_cstr(find->total_buf));
+	DD_EXPECT(t, find->edit.control.bounds.width >= 150.0f);
+	DD_EXPECT(t, find->prev.control.bounds.x > find->total.control.bounds.x + find->total.control.bounds.width);
+	DD_EXPECT(t, find->next.control.bounds.x > find->prev.control.bounds.x + find->prev.control.bounds.width);
+	DD_EXPECT(t, find->close.control.bounds.x > find->next.control.bounds.x + find->next.control.bounds.width);
+	DD_EXPECT(t, find->close.control.bounds.x + find->close.control.bounds.width <= 320.0f);
+	ui_window_resize(u.w, (ld_size){1280, 800}, 1.0f);
+	tui_frame(&u);
+	DD_EXPECT(t, find->edit.control.bounds.width == full_width && (find->count.control.live & UI_SHOWN) != 0);
+	DD_EXPECT(t, (find->edit.control.live & UI_FOCUSED) != 0 && (find->total.control.live & UI_SHOWN) == 0);
+	DD_EXPECT_STR(t, "potato", dd_string_cstr(find->find_buf));
+
 	const wv_matches* m = &pt_app()->page.matches;
 	DD_EXPECT(t,
 	          m->boxes[m->first[0]].y < m->boxes[m->first[1]].y && m->boxes[m->first[1]].y < m->boxes[m->first[2]].y);
@@ -612,6 +632,46 @@ static void test_responsive_title_bar(dd_test* t)
 	DD_EXPECT(t, narrow.width >= 180.0f && narrow.width < normal_width);
 	DD_EXPECT(t, narrow.x + narrow.width < title->menu_btn.control.bounds.x);
 	DD_EXPECT(t, tui_click_control(&u, &pt_app()->title_view.view, PT_ID_ADDRESS));
+	DD_EXPECT(t, tui_key(&u, 'A', UI_MOD_CTRL));
+	DD_EXPECT(t, tui_type(&u, "unfinished"));
+	const int32_t caption = (pf_capabilities() & PF_CAP_DRAWN_CAPTION) != 0 ? 140 : 0;
+	const int32_t widths[] = {540, 539, 500, 499, 460, 459, 540};
+	for (size_t i = 0; i < sizeof widths / sizeof widths[0]; ++i)
+	{
+		ui_window_resize(u.w, (ld_size){widths[i] + caption, 800}, 1.0f);
+		tui_frame(&u);
+		DD_EXPECT(t, ((title->home.control.live & UI_SHOWN) != 0) == (widths[i] >= 540));
+		DD_EXPECT(t, ((title->forward.control.live & UI_SHOWN) != 0) == (widths[i] >= 500));
+		DD_EXPECT(t, ((title->refresh.control.live & UI_SHOWN) != 0) == (widths[i] >= 460));
+		DD_EXPECT(t, title->address.control.bounds.width >= 280.0f && (title->address.control.live & UI_FOCUSED) != 0);
+		DD_EXPECT_STR(t, "unfinished", dd_string_cstr(title->address_buf));
+		DD_EXPECT(t, ui_window_hit(u.w, (ld_point){(int32_t)title->back.control.bounds.x - 6, 24}) == UI_HIT_CAPTION);
+	}
+	ui_window_resize(u.w, (ld_size){459 + caption, 800}, 1.0f);
+	tui_frame(&u);
+	DD_EXPECT(t, tui_click_control(&u, &title->view, PT_ID_MENU_BTN));
+	tui_frame(&u);
+	dd_pack pack = dd_pack_alloc(t->alloc);
+	const ui_snapshot* snapshot = NULL;
+	if (DD_EXPECT_OK(t, ui_window_snapshot(u.w, &pack, &snapshot)))
+	{
+		const ui_snapshot_node_list nodes = ui_snapshot_nodes(snapshot);
+		bool has_home = false;
+		bool has_forward = false;
+		bool has_refresh = false;
+		for (size_t i = 0; i < nodes.len; ++i)
+		{
+			const ui_snapshot_node* node = &nodes.p[i];
+			if (node->surface != 0)
+			{
+				has_home |= node->command == PT_CMD_HOME;
+				has_forward |= node->command == PT_CMD_FORWARD && (node->state & UI_STATE_DISABLED) != 0;
+				has_refresh |= node->command == PT_CMD_REFRESH;
+			}
+		}
+		DD_EXPECT(t, has_home && has_forward && has_refresh);
+		dd_block_free(&snapshot->block, t->alloc);
+	}
 	tui_end(&u);
 }
 

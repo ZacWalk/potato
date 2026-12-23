@@ -164,16 +164,19 @@ static void report_find(const pt_page_state* p)
 	if (p->find_query[0] == 0)
 	{
 		a->find_view.count_buf[0] = 0;
+		a->find_view.total_buf[0] = 0;
 	}
 	else
 	{
 		const size_t count = p->matches.count;
 		const int32_t cur = count > 0 && p->match_index >= 0 ? p->match_index + 1 : 0;
 		(void)snprintf(a->find_view.count_buf, sizeof a->find_view.count_buf, "%d/%zu", cur, count);
+		(void)snprintf(a->find_view.total_buf, sizeof a->find_view.total_buf, "%zu", count);
 	}
 	if (ui_view_shown(&a->find_view.view))
 	{
 		ui_update(&a->find_view.view, PT_ID_FIND_COUNT);
+		ui_update(&a->find_view.view, PT_ID_FIND_TOTAL);
 	}
 }
 
