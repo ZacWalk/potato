@@ -176,6 +176,11 @@ bool pt_same_document(dd_string a, dd_string b)
 	return true;
 }
 
+static bool http_space(uint8_t c)
+{
+	return c == ' ' || c == '\t' || c == '\r' || c == '\n';
+}
+
 bool pt_is_plain_text(dd_string content_type)
 {
 	size_t end = content_type.len;
@@ -187,12 +192,13 @@ bool pt_is_plain_text(dd_string content_type)
 			break;
 		}
 	}
+	/* HTTP whitespace (space, tab, CR, LF) may surround the media type. */
 	size_t start = 0;
-	while (start < end && content_type.p[start] == ' ')
+	while (start < end && http_space(content_type.p[start]))
 	{
 		start++;
 	}
-	while (end > start && content_type.p[end - 1] == ' ')
+	while (end > start && http_space(content_type.p[end - 1]))
 	{
 		end--;
 	}
@@ -624,6 +630,64 @@ dd_string pt_resolve_url(dd_string base, dd_string rel, dd_arena* out)
 	}
 
 	return dd_arena_string(out, rel);
+}
+
+bool pt_is_text_file_path(dd_string path)
+{
+	const dd_string ext = sys_path_extension(path);
+	return ext.len == 4 && pt_find_ignoring_case(ext, (dd_string)DD_STR(".txt")) == 0;
+}
+
+/* Windows opens a path that names another machine through the file-sharing client, so such a path is network
+   access: \\host\share and //host/share, \\?\UNC\..., \??\UNC\..., and any other device-namespace path that is
+   not a drive's (\\?\C:\ and \\.\C:\ stay local). */
+static bool windows_remote_path(dd_string p)
+{
+	if (p.len < 2 || !is_sep(p.p[0]))
+	{
+		return false;
+	}
+	const bool nt_prefix = p.len >= 4 && p.p[1] == '?' && p.p[2] == '?' && is_sep(p.p[3]);
+	if (!is_sep(p.p[1]) && !nt_prefix)
+	{
+		return false;
+	}
+	/* \\?\X:, \\.\X: and \??\X: are a drive's own paths. */
+	const bool device = nt_prefix || (p.len >= 4 && (p.p[2] == '?' || p.p[2] == '.') && is_sep(p.p[3]));
+	if (device && p.len >= 6 && isalpha(p.p[4]) && p.p[5] == ':')
+	{
+		return false;
+	}
+	return true;
+}
+
+bool pt_is_remote_file_path(dd_string value)
+{
+	if (value.len >= 7 && ascii_ieq_n(value.p, (const uint8_t*)"file://", 7))
+	{
+		size_t host_end = 7;
+		while (host_end < value.len && value.p[host_end] != '/' && value.p[host_end] != '\\')
+		{
+			host_end++;
+		}
+		const size_t host_len = host_end - 7;
+		const bool local_host = host_len == 0 ||
+		                        (host_len == 9 && ascii_ieq_n(value.p + 7, (const uint8_t*)"localhost", 9));
+		if (!local_host)
+		{
+			return true;
+		}
+	}
+	if (!pt_windows_path_semantics())
+	{
+		return false;
+	}
+	/* Room for a path and the current folder before it; one that does not fit is refused. */
+	uint8_t storage[4 * PT_URL_CAP];
+	dd_arena scratch;
+	dd_arena_init(&scratch, dd_slice_u8_make(storage, sizeof storage));
+	const dd_string path = pt_absolute_file_path(value, &scratch);
+	return scratch.failed || windows_remote_path(path);
 }
 
 dd_string pt_absolute_file_path(dd_string value, dd_arena* out)

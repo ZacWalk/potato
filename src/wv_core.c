@@ -543,8 +543,12 @@ size_t wv_find_last_of(const char* s, char c)
 int wv_stoi(const char* s, int def)
 {
 	char* end = NULL;
-	long v = strtol(s, &end, 10);
-	return end != s ? (int)v : def;
+	const int64_t v = strtoll(s, &end, 10);
+	if (end == s)
+	{
+		return def;
+	}
+	return v > INT32_MAX ? INT32_MAX : v < INT32_MIN ? INT32_MIN : (int)v;
 }
 
 long wv_stol(const char* s, int base, long def)
@@ -557,8 +561,12 @@ long wv_stol(const char* s, int base, long def)
 float wv_stof(const char* s, float def)
 {
 	char* end = NULL;
-	float v = strtof(s, &end);
-	return end != s ? v : def;
+	const float v = strtof(s, &end);
+	if (end == s || !(v == v))
+	{
+		return def;
+	}
+	return v > FLT_MAX ? FLT_MAX : v < -FLT_MAX ? -FLT_MAX : v;
 }
 
 int wv_value_index_n(const char* val, size_t len, const char* strings, int def, char delim)
@@ -730,13 +738,13 @@ int wv_length_calc_percent(const wv_length* l, int width)
 {
 	if (l->calc)
 	{
-		return (int)((double)l->calc_percent / 100.0 * width + (double)l->calc_fixed);
+		return wv_px_d((double)l->calc_percent / 100.0 * width + (double)l->calc_fixed);
 	}
 	if (!wv_length_is_predefined(l))
 	{
 		if (l->units == WV_CSS_UNITS_PERCENTAGE)
 		{
-			return (int)((double)width * (double)l->value / 100.0);
+			return wv_px_d((double)width * (double)wv_length_val(l) / 100.0);
 		}
 		return (int)wv_length_val(l);
 	}
@@ -767,8 +775,9 @@ void wv_length_resolve_calc(wv_length* l, float font_size, float root_font_size,
 	{
 		return;
 	}
-	l->calc_fixed += l->calc_em * (font_size - 16.0f) + l->calc_rem * (root_font_size - 16.0f) +
-	                 l->calc_vw * vw / 100.0f + l->calc_vh * vh / 100.0f;
+	l->calc_fixed = wv_px_clamp_f(l->calc_fixed + l->calc_em * (font_size - 16.0f) +
+	                              l->calc_rem * (root_font_size - 16.0f) + l->calc_vw * vw / 100.0f +
+	                              l->calc_vh * vh / 100.0f);
 	l->calc_em = l->calc_rem = l->calc_vw = l->calc_vh = 0;
 }
 
@@ -828,7 +837,7 @@ void wv_length_from_string(wv_length* l, const char* str, const char* predefs, i
 		float v = strtof(buf, &end);
 		if (end != buf)
 		{
-			l->value = v;
+			l->value = wv_px_clamp_f(v);
 			l->units = num == len ? WV_CSS_UNITS_NONE
 			                      : (wv_css_units)wv_value_index_n(str + num, len - num, WV_CSS_UNITS_STRINGS,
 			                                                       WV_CSS_UNITS_NONE, ';');
@@ -1090,13 +1099,14 @@ bool wv_length_parse_calc(wv_length* l, const char* str)
 	{
 		return false;
 	}
-	/* A bare number in a length context is pixels. */
-	l->calc_percent = value.percent;
-	l->calc_fixed = value.px + value.number + (value.em + value.rem) * 16.0f;
-	l->calc_em = value.em;
-	l->calc_rem = value.rem;
-	l->calc_vw = value.vw;
-	l->calc_vh = value.vh;
+	/* A bare number in a length context is pixels. Each part is held finite and within WV_MAX_PX: the terms can
+	   overflow, and an infinite or NaN part would poison every sum it reaches. */
+	l->calc_percent = wv_px_clamp_f(value.percent);
+	l->calc_fixed = wv_px_clamp_f(value.px + value.number + (value.em + value.rem) * 16.0f);
+	l->calc_em = wv_px_clamp_f(value.em);
+	l->calc_rem = wv_px_clamp_f(value.rem);
+	l->calc_vw = wv_px_clamp_f(value.vw);
+	l->calc_vh = wv_px_clamp_f(value.vh);
 	return true;
 }
 

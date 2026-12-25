@@ -864,6 +864,16 @@ static void load_url(dd_string url)
 				continue;
 			}
 			const dd_string local = pt_absolute_file_path(cand, &a->scratch);
+			/* Without the network tier an agent session never reaches another machine through a file path. */
+			if (a->agent_mode && !a->agent_options.allow.network &&
+			    (pt_is_remote_file_path(cand) || pt_is_remote_file_path(local)))
+			{
+				show_error(url, (dd_string)DD_STR("The network is not allowed"),
+				           (dd_string)DD_STR("This agent session opens local files and Potato's own pages: "
+				                             "-mcp-allow:network lets it open files on other machines."));
+				dd_arena_restore(&a->scratch, mark);
+				return;
+			}
 			sys_file_info info;
 			if (sys_path_info(local, &info, NULL) != DD_OK)
 			{
@@ -879,8 +889,7 @@ static void load_url(dd_string url)
 			memcpy(a->current_url, url.p, ulen);
 			a->current_url[ulen] = 0;
 			const dd_string bytes = read_file_arena(local, &a->scratch);
-			const dd_string ext = sys_path_extension(local);
-			if (ext.len == 4 && pt_find_ignoring_case(ext, (dd_string)DD_STR(".txt")) == 0)
+			if (pt_is_text_file_path(local))
 			{
 				const dd_string html = pt_plain_text_page(bytes, dd_string_make(NULL, 0), &a->scratch);
 				pt_page_load_html(&a->page, local, html, (dd_string)DD_STR("text/html; charset=utf-8"), anchor,

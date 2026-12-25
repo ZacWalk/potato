@@ -64,6 +64,7 @@ its agent tools are in [mcp.md](mcp.md), its commands and rules in [AGENTS.md](.
   the document.
 - **Requests**: each stylesheet or image a document asks for is a request in `arena`, named by its index and
   answered once; a second answer, or one for an index the document never made, is dropped and its image released.
+  An answer names where it came from after redirects, and a stylesheet's own URLs and imports resolve against that.
   The `images` map holds null for an image on its way, so each URL is asked for once.
 - **Images**: a `wv_image` is a record from the allocator that owns its pixels: a decoded `pf_image_block`, or an
   SVG's stand-in, a grey box crossed at the size the SVG names (300 by 150 if none, at most 2048 a side). It is put in
@@ -113,7 +114,8 @@ What crosses ([platform.md](../../libdesktop/docs/platform.md#posted-work)):
   end.
 - **A resource** is a job in one of `g_host.jobs`' 512 slots, named by a ticket: its slot and the generation the
   slot was taken with. `host_load_resource` gives the job its own copy of the address; a web address is fetched by the
-  resources' session, whose callbacks write the response into the job's scratch file and hand a whole response under
+  resources' session, whose callbacks keep the address its redirects led to, write the response into the job's
+  scratch file and hand a whole response under
   400 to the decode strand, while a local file or a `data:` URL goes to the strand at once. The strand takes the
   job's address and file under the lock, reads and decodes outside it into memory of its own (a stylesheet's text,
   or an image with no texture), and gives the job what it made only while the ticket still names a job being

@@ -13,6 +13,7 @@
 #include "wv.h"
 
 #include <ctype.h>
+#include <float.h>
 #include <math.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -33,13 +34,59 @@ static inline int wv_clamp(int v, int lo, int hi)
 {
 	return v < lo ? lo : v > hi ? hi : v;
 }
-static inline int wv_round_f(float v)
+/* The largest length, in pixels, layout works with. CSS can name any number; past this a length is clamped, so every
+   conversion to int and every sum of a few lengths stays defined. */
+enum
 {
-	return (int)lroundf(v);
+	WV_MAX_PX = 1 << 24
+};
+
+/* The deepest the parser builds the element tree, counting the root as 1. The tree's traversals recurse, so this
+   bounds their stack: a level of layout under AddressSanitizer takes about 4 KiB, so 128 levels stay well inside a
+   1 MiB thread stack. Deeper markup is attached at this depth. */
+enum
+{
+	WV_MAX_TREE_DEPTH = 128
+};
+
+/* v as a pixel count, truncated: NaN is 0 and anything beyond WV_MAX_PX either way is clamped to it. */
+static inline int wv_px_d(double v)
+{
+	if (!(v == v))
+	{
+		return 0;
+	}
+	if (v > (double)WV_MAX_PX)
+	{
+		return WV_MAX_PX;
+	}
+	if (v < -(double)WV_MAX_PX)
+	{
+		return -WV_MAX_PX;
+	}
+	return (int)v;
+}
+static inline float wv_px_clamp_f(float v)
+{
+	if (!(v == v))
+	{
+		return 0.0f;
+	}
+	return v > (float)WV_MAX_PX ? (float)WV_MAX_PX : v < -(float)WV_MAX_PX ? -(float)WV_MAX_PX : v;
 }
 static inline int wv_round_d(double v)
 {
-	return (int)lround(v);
+	return wv_px_d(v < 0.0 ? v - 0.5 : v + 0.5);
+}
+static inline int wv_round_f(float v)
+{
+	return wv_round_d((double)v);
+}
+/* a + b, held at INT_MIN or INT_MAX rather than overflowing. */
+static inline int wv_add_sat(int a, int b)
+{
+	const int64_t s = (int64_t)a + (int64_t)b;
+	return s > INT32_MAX ? INT32_MAX : s < INT32_MIN ? INT32_MIN : (int)s;
 }
 
 /* ---- Vectors and maps -------------------------------------------------------------------------------------- */
@@ -732,20 +779,27 @@ static inline int wv_length_predef(const wv_length* l)
 }
 static inline void wv_length_set(wv_length* l, float v, wv_css_units units)
 {
-	l->value = v;
+	l->value = wv_px_clamp_f(v);
 	l->predefined = false;
 	l->calc = false;
 	l->units = units;
 }
+/* Finite and within WV_MAX_PX either way, so it converts to int. */
 static inline float wv_length_val(const wv_length* l)
 {
-	return l->predefined ? 0 : l->value;
+	return l->predefined ? 0 : wv_px_clamp_f(l->value);
 }
 static inline bool wv_length_has_percent(const wv_length* l)
 {
 	return l->calc ? l->calc_percent != 0 : !l->predefined && l->units == WV_CSS_UNITS_PERCENTAGE;
 }
 int wv_length_calc_percent(const wv_length* l, int width);
+/* A width, height or one of their limits: never negative, as a calc() that goes below zero is clamped to it. */
+static inline int wv_length_size(const wv_length* l, int width)
+{
+	const int v = wv_length_calc_percent(l, width);
+	return v > 0 ? v : 0;
+}
 bool wv_length_eq(const wv_length* a, const wv_length* b);
 void wv_length_resolve_calc(wv_length* l, float font_size, float root_font_size, float vw, float vh);
 float wv_resolve_term_to_px(float value, wv_css_units units);
@@ -2137,6 +2191,8 @@ typedef struct wv_renderer
 	wv_pos_vec clips;
 	dd_arena* arena;
 	int clip_depth;
+	/* The rectangle being painted, set by wv_list_replay; a repeated background is tiled only across it. */
+	const wv_pos* visible;
 } wv_renderer;
 
 void wv_list_draw_text(wv_display_list* l, const char* text, size_t len, wv_font font, wv_color color, wv_pos pos);

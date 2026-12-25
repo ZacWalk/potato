@@ -1051,8 +1051,12 @@ static void push_element(wv_parser* p, wv_element* el)
 	{
 		return;
 	}
-	/* A refused child stays on the stack, out of the tree, so what it holds goes nowhere too. */
-	wv_el_append_child(WV_BACK(&p->stack), el);
+	/* A refused child stays on the stack, out of the tree, so what it holds goes nowhere too. Past WV_MAX_TREE_DEPTH
+	   an element joins the deepest element allowed, as its sibling would, rather than going deeper: the cascade,
+	   layout and painting recurse through the tree, and the tree's depth must not be the page's to choose. The stack
+	   keeps every open element, so end tags still match. */
+	wv_element* parent = p->stack.len >= WV_MAX_TREE_DEPTH ? p->stack.p[WV_MAX_TREE_DEPTH - 1] : WV_BACK(&p->stack);
+	wv_el_append_child(parent, el);
 	WV_PUSH(p->a, &p->stack, el);
 }
 
@@ -1406,7 +1410,7 @@ static void request(wv_document* doc, wv_resource_kind kind, const char* url, co
 	}
 	if (!doc->host->load_resource(doc->host->ctx, doc, index, kind, wv_s(url)))
 	{
-		wv_document_resource_arrived(doc, index, false, (dd_string){0}, NULL);
+		wv_document_resource_arrived(doc, index, false, (dd_string){0}, (dd_string){0}, NULL);
 	}
 }
 
@@ -1429,7 +1433,8 @@ static void request_restyle(wv_document* doc)
 	}
 }
 
-void wv_document_resource_arrived(wv_document* doc, uint32_t request_index, bool ok, dd_string text, wv_image* image)
+void wv_document_resource_arrived(wv_document* doc, uint32_t request_index, bool ok, dd_string url, dd_string text,
+                                  wv_image* image)
 {
 	if (request_index >= doc->requests.len || doc->requests.p[request_index].answered)
 	{
@@ -1456,9 +1461,16 @@ void wv_document_resource_arrived(wv_document* doc, uint32_t request_index, bool
 			finished(doc, r.kind, r.url, false);
 			return;
 		}
-		diag(doc, "Stylesheet downloaded: %zu bytes: %s", text.len, r.url);
+		/* Its own relative URLs and @imports resolve against where it came from, past any redirect. */
+		const char* base = url.len != 0 ? dup_s(&doc->arena, url) : r.url;
+		if (base == wv_empty)
+		{
+			finished(doc, r.kind, r.url, false);
+			return;
+		}
+		diag(doc, "Stylesheet downloaded: %zu bytes: %s", text.len, base);
 		const uint32_t before = doc->css.selectors.len;
-		wv_css_parse(&doc->css, doc, css, r.url, wv_media_list_parse(&doc->arena, r.media, r.outer), r.sheet);
+		wv_css_parse(&doc->css, doc, css, base, wv_media_list_parse(&doc->arena, r.media, r.outer), r.sheet);
 		wv_css_sort(&doc->css, &doc->arena);
 		diag(doc, "Stylesheet parsed: %u selectors added, %u total: %s", (unsigned)(doc->css.selectors.len - before),
 		     (unsigned)doc->css.selectors.len, r.url);

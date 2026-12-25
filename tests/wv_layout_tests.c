@@ -1172,7 +1172,8 @@ static void style_resource_admission(dd_test* t)
 		if (DD_EXPECT_EQ_U64(t, 2, doc->requests.len) && DD_EXPECT_EQ_U64(t, 1, a.admitted))
 		{
 			DD_EXPECT(t, doc->requests.p[0].answered && !doc->requests.p[1].answered);
-			wv_document_resource_arrived(doc, a.admitted, true, (dd_string)DD_STR("p{}"), NULL);
+			wv_document_resource_arrived(doc, a.admitted, true, dd_string_make(NULL, 0), (dd_string)DD_STR("p{}"),
+			                             NULL);
 			wv_document_render(doc, 400);
 			DD_EXPECT_STR(t, "srfsao", dd_string_make(a.events, a.count));
 			DD_EXPECT(t, doc->requests.p[0].answered && doc->requests.p[1].answered);
@@ -1199,7 +1200,7 @@ static void style_import_ranks_before_importer(dd_test* t)
 	{
 		/* a.css imports b.css, c.css for print only, and itself; its own width outranks the one it imports. Each
 		   statement ends at its ';' rather than swallowing the rules after it. */
-		wv_document_resource_arrived(doc, ih.requests[0], true,
+		wv_document_resource_arrived(doc, ih.requests[0], true, dd_string_make(NULL, 0),
 		                             (dd_string)DD_STR("@charset \"utf-8\";\n@import 'b.css';\n@import url(\"c.css\") "
 		                                               "print;\n@import url(a.css);\n.a{width:20px}"),
 		                             NULL);
@@ -1207,15 +1208,52 @@ static void style_import_ranks_before_importer(dd_test* t)
 		{
 			DD_EXPECT(t, strcmp(ih.urls[1], "https://example.invalid/b.css") == 0);
 			DD_EXPECT(t, strcmp(ih.urls[2], "https://example.invalid/c.css") == 0);
-			wv_document_resource_arrived(doc, ih.requests[1], true, (dd_string)DD_STR(".a{width:10px;height:7px}"),
-			                             NULL);
-			wv_document_resource_arrived(doc, ih.requests[2], true, (dd_string)DD_STR(".a{height:50px}"), NULL);
+			wv_document_resource_arrived(doc, ih.requests[1], true, dd_string_make(NULL, 0),
+			                             (dd_string)DD_STR(".a{width:10px;height:7px}"), NULL);
+			wv_document_resource_arrived(doc, ih.requests[2], true, dd_string_make(NULL, 0),
+			                             (dd_string)DD_STR(".a{height:50px}"), NULL);
 		}
 		wv_document_render(doc, 1000);
 		const wv_element* el = wv_test_element_with_id(wv_document_root(doc), "t");
 		DD_EXPECT_EQ_I64(t, 20, (int64_t)wv_test_box_width(el));
 		const wv_box* box = el != NULL ? wv_element_box(el) : NULL;
 		DD_EXPECT_EQ_I64(t, 7, box != NULL ? (int64_t)wv_box_height(box) : -1);
+		wv_document_destroy(doc);
+	}
+	wv_set_host(prev);
+}
+
+/* A stylesheet answered from where a redirect led resolves its own URLs against there, not where it was asked for. */
+static void style_redirected_sheet_resolves_against_landed_url(dd_test* t)
+{
+	import_host ih;
+	memset(&ih, 0, sizeof ih);
+	wv_test_host_init(&ih.th, t->alloc);
+	ih.th.host.ctx = &ih;
+	ih.th.host.load_resource = import_load_resource;
+	const wv_host* prev = wv_current_host();
+	wv_set_host(&ih.th.host);
+
+	wv_document* doc = wv_test_create_and_render(
+		"<html><head><link rel='stylesheet' href='a.css'></head><body><div id='t' class='a'></div></body></html>", 1000,
+		896);
+	if (DD_EXPECT(t, doc != NULL) && DD_EXPECT_EQ_U64(t, 1, ih.count))
+	{
+		wv_document_resource_arrived(doc, ih.requests[0], true, (dd_string)DD_STR("https://cdn.invalid/css/a.css"),
+		                             (dd_string)DD_STR("@import 'b.css';\n.a{width:5px;height:5px;"
+		                                               "background-image:url(img/p.png)}"),
+		                             NULL);
+		if (DD_EXPECT_EQ_U64(t, 2, ih.count))
+		{
+			DD_EXPECT(t, strcmp(ih.urls[1], "https://cdn.invalid/css/b.css") == 0);
+		}
+		wv_document_render(doc, 1000);
+		bool image_asked = false;
+		for (uint32_t i = 2; i < ih.count; i++)
+		{
+			image_asked = image_asked || strcmp(ih.urls[i], "https://cdn.invalid/css/img/p.png") == 0;
+		}
+		DD_EXPECT(t, image_asked);
 		wv_document_destroy(doc);
 	}
 	wv_set_host(prev);
@@ -1268,7 +1306,8 @@ static void style_refused_stylesheet_copy_fails(dd_test* t)
 		const dd_arena arena = doc->arena;
 		dd_arena_init(&doc->arena, dd_slice_u8_make(NULL, 0));
 
-		wv_document_resource_arrived(doc, ih.requests[0], true, (dd_string)DD_STR(".a{width:10px}"), NULL);
+		wv_document_resource_arrived(doc, ih.requests[0], true, dd_string_make(NULL, 0),
+		                             (dd_string)DD_STR(".a{width:10px}"), NULL);
 		DD_EXPECT_EQ_U64(t, 1, completion.count);
 		DD_EXPECT(t, !completion.ok);
 
@@ -1295,13 +1334,14 @@ static void style_url_reads_to_its_own_close(dd_test* t)
 	wv_document* doc = import_document(t, &ih);
 	if (doc)
 	{
-		wv_document_resource_arrived(doc, ih.requests[0], true,
+		wv_document_resource_arrived(doc, ih.requests[0], true, dd_string_make(NULL, 0),
 		                             (dd_string)DD_STR("@import url(\"b).css\") print;\n.a{width:20px;height:5px}"),
 		                             NULL);
 		if (DD_EXPECT_EQ_U64(t, 2, ih.count))
 		{
 			DD_EXPECT_STR(t, "https://example.invalid/b).css", dd_string_cstr(ih.urls[1]));
-			wv_document_resource_arrived(doc, ih.requests[1], true, (dd_string)DD_STR(".a{width:30px}"), NULL);
+			wv_document_resource_arrived(doc, ih.requests[1], true, dd_string_make(NULL, 0),
+			                             (dd_string)DD_STR(".a{width:30px}"), NULL);
 		}
 		wv_document_render(doc, 1000);
 		DD_EXPECT_EQ_I64(t, 20, (int64_t)wv_test_box_width(wv_test_element_with_id(wv_document_root(doc), "t")));
@@ -1318,7 +1358,7 @@ static void style_late_import_is_ignored(dd_test* t)
 	wv_document* doc = import_document(t, &ih);
 	if (doc)
 	{
-		wv_document_resource_arrived(doc, ih.requests[0], true,
+		wv_document_resource_arrived(doc, ih.requests[0], true, dd_string_make(NULL, 0),
 		                             (dd_string)DD_STR(
 										 "@charset \"utf-8\";\n@layer base;\n@import 'b.css';\n"
 										 ".a{width:20px}\n@import 'c.css';\n@media all{@import 'd.css';}"),
@@ -1332,7 +1372,7 @@ static void style_late_import_is_ignored(dd_test* t)
 		wv_document* doc2 = import_document(t, &other);
 		if (doc2)
 		{
-			wv_document_resource_arrived(doc2, other.requests[0], true,
+			wv_document_resource_arrived(doc2, other.requests[0], true, dd_string_make(NULL, 0),
 			                             (dd_string)DD_STR("@font-face{font-family:x}\n@import 'b.css';"), NULL);
 			DD_EXPECT_EQ_U64(t, 1, other.count);
 			wv_document_destroy(doc2);
@@ -1798,7 +1838,7 @@ static void paint_stand_in_picture_no_background(dd_test* t)
 			{
 				img->stand_in = sh.arrivals[i].is_svg;
 				wv_document_resource_arrived(doc, sh.arrivals[i].request, true, dd_string_make(NULL, 0),
-				                             (wv_image*)img);
+				                             dd_string_make(NULL, 0), (wv_image*)img);
 			}
 		}
 		wv_document_render(doc, 400);
@@ -2166,7 +2206,243 @@ static void layout_refused_grid_tracks_are_reported(dd_test* t)
 	DD_EXPECT_EQ_U64(t, 1, layout_with_refused_scratch(t, html, "Grid layout is incomplete: out of memory."));
 }
 
+/* ---- Extreme values ----------------------------------------------------------------------------------------- */
+
+static int text_draw_index(const wv_test_recorder* rec, const char* text)
+{
+	for (uint32_t i = 0; i < rec->text_count; i++)
+	{
+		if (strcmp(rec->texts[i].text, text) == 0)
+		{
+			return (int)i;
+		}
+	}
+	return -1;
+}
+
+static void paint_extreme_z_index_keeps_order(dd_test* t)
+{
+	wv_test_host th;
+	wv_test_host_init(&th, t->alloc);
+	const wv_host* prev = wv_current_host();
+	wv_set_host(&th.host);
+
+	wv_test_recorder rec;
+	should_paint_html(t,
+	                  "<html><body><div style='position:relative;z-index:2147483647'>top</div>"
+	                  "<div style='position:relative;z-index:2147483646'>under</div>"
+	                  "<div style='position:relative;z-index:99999999999'>huge</div>"
+	                  "<div style='position:relative;z-index:-99999999999'>bottom</div>"
+	                  "<div style='position:relative;z-index:1'>low</div></body></html>",
+	                  &rec);
+	const int top = text_draw_index(&rec, "top");
+	const int under = text_draw_index(&rec, "under");
+	const int huge = text_draw_index(&rec, "huge");
+	const int bottom = text_draw_index(&rec, "bottom");
+	const int low = text_draw_index(&rec, "low");
+	if (DD_EXPECT(t, top >= 0 && under >= 0 && huge >= 0 && bottom >= 0 && low >= 0))
+	{
+		DD_EXPECT(t, bottom < low);
+		DD_EXPECT(t, low < under);
+		DD_EXPECT(t, under < top);
+		/* A z-index past INT_MAX is INT_MAX: tied with top, so painted after it in document order. */
+		DD_EXPECT(t, top < huge);
+	}
+	wv_set_host(prev);
+}
+
+static void paint_ordered_list_saturates_at_int_max(dd_test* t)
+{
+	wv_test_host th;
+	wv_test_host_init(&th, t->alloc);
+	const wv_host* prev = wv_current_host();
+	wv_set_host(&th.host);
+
+	wv_test_recorder rec;
+	should_paint_html(t,
+	                  "<html><body><ol start='2147483647'><li>a</li><li>b</li><li>c</li></ol>"
+	                  "<ol start='99999999999'><li>d</li></ol>"
+	                  "<ol><li value='2147483647'>e</li><li>f</li></ol>"
+	                  "<ol reversed start='-2147483648'><li>g</li><li>h</li></ol></body></html>",
+	                  &rec);
+	DD_EXPECT(t, wv_test_rec_find_text(&rec, "2147483647. ", NULL));
+	wv_set_host(prev);
+}
+
+static void layout_huge_lengths_stay_finite(dd_test* t)
+{
+	wv_test_host th;
+	wv_test_host_init(&th, t->alloc);
+	const wv_host* prev = wv_current_host();
+	wv_set_host(&th.host);
+
+	/* 38 digits: far past any int, and past a float's range when multiplied. */
+	static const char* const ids[] = {"a", "b", "c", "d", "e", "f"};
+	static const char html[] =
+		"<html><body><div id='a' style='width:99999999999999999999999999999999999999px;height:99999999999999999999999999999999999999px'></div>"
+		"<div id='b' style='width:99999999999999999999999999999999999999px;padding-left:99999999999999999999999999999999999999px'></div>"
+		"<div id='c' style='width:calc(99999999999999999999999999999999999999px * 99999999999999999999999999999999999999);height:5px'></div>"
+		"<div id='d' style='width:99999999999999999999999999999999999999%;line-height:99999999999999999999999999999999999999;font-size:99999999999999999999999999999999999999px'>x</div>"
+		"<div id='e' style='margin-left:-99999999999999999999999999999999999999px;height:5px'></div>"
+		"<div id='f' style='width:calc(100% - 99999999999999999999999999999999999999px);height:5px'></div></body></html>";
+	for (size_t i = 0; i < sizeof ids / sizeof ids[0]; i++)
+	{
+		const wv_pos box = wv_test_box_of(html, ids[i], 400);
+		DD_EXPECT(t, box.width >= 0 && box.width <= WV_MAX_PX * 4);
+		DD_EXPECT(t, box.height >= 0);
+	}
+	wv_set_host(prev);
+}
+
+static void layout_huge_flex_shrink_stays_finite(dd_test* t)
+{
+	wv_test_host th;
+	wv_test_host_init(&th, t->alloc);
+	const wv_host* prev = wv_current_host();
+	wv_set_host(&th.host);
+
+	static const char html[] = "<html><body style='margin:0'><div style='display:flex;width:100px'>"
+							   "<div id='a' style='flex-shrink:1e38;width:200px;min-width:0'></div>"
+							   "<div id='b' style='flex-shrink:3e38;width:200px;min-width:0'></div>"
+							   "<div id='c' style='flex-grow:3e38;flex-shrink:-1;width:10px;min-width:0'></div>"
+							   "</div></body></html>";
+	const wv_pos a = wv_test_box_of(html, "a", 400);
+	const wv_pos b = wv_test_box_of(html, "b", 400);
+	const wv_pos c = wv_test_box_of(html, "c", 400);
+	DD_EXPECT(t, a.width >= 0 && a.width <= 200);
+	DD_EXPECT(t, b.width >= 0 && b.width <= 200);
+	DD_EXPECT(t, c.width >= 0 && c.width <= 400);
+	wv_set_host(prev);
+}
+
+static int element_depth(wv_element* el)
+{
+	int depth = 0;
+	while (el != NULL && wv_element_child_count(el) != 0)
+	{
+		el = wv_element_child(el, wv_element_child_count(el) - 1);
+		depth++;
+	}
+	return depth;
+}
+
+/* A legal page nested far deeper than any style, layout or paint walk could recurse is capped as it is parsed. */
+static void layout_deep_nesting_is_capped(dd_test* t)
+{
+	wv_test_host th;
+	wv_test_host_init(&th, t->alloc);
+	const wv_host* prev = wv_current_host();
+	wv_set_host(&th.host);
+
+	/* Nested tables are left out: each level lays its cells out several times, so their cost grows with the power
+	   of the depth long before the cap. */
+	static const char* const opens[] = {"<div>",
+	                                    "<span>",
+	                                    "<ul><li>",
+	                                    "<div style='display:flex'>",
+	                                    "<b><i>",
+	                                    "<span><div>",
+	                                    "<div style='float:left'>",
+	                                    "<div style='position:relative'>"};
+	/* Thousands of levels: dozens of times what a thread's stack would hold without the cap. */
+	const size_t target = (size_t)64 * 1024;
+	for (size_t k = 0; k < sizeof opens / sizeof opens[0]; k++)
+	{
+		const size_t open_len = strlen(opens[k]);
+		const size_t count = target / open_len;
+		char* html = (char*)dd_alloc(t->alloc, count * open_len + 2);
+		if (!DD_EXPECT(t, html != NULL))
+		{
+			break;
+		}
+		for (size_t i = 0; i < count; i++)
+		{
+			memcpy(html + i * open_len, opens[k], open_len);
+		}
+		html[count * open_len] = 'x';
+		html[count * open_len + 1] = 0;
+		wv_document* doc = wv_test_create_and_render(html, 400, 300);
+		if (DD_EXPECT(t, doc != NULL))
+		{
+			wv_test_recorder rec;
+			wv_test_recorder_init(&rec);
+			wv_pos client = {0, 0, 400, 300};
+			wv_document_draw(doc, &rec.device, 0, 0, &client);
+			DD_EXPECT(t, element_depth(wv_document_root(doc)) <= WV_MAX_TREE_DEPTH + 1);
+			wv_document_destroy(doc);
+		}
+		dd_free(t->alloc, html, count * open_len + 2);
+	}
+	wv_set_host(prev);
+}
+
+static void paint_background_tiles_at_requested_size_inside_clip(dd_test* t)
+{
+	dd_arena scratch;
+	dd_arena_init_growable(&scratch, t->alloc, 0);
+	wv_test_recorder rec;
+	wv_test_recorder_init(&rec);
+	wv_renderer r = {.dc = &rec.device, .client_pos = {0, 0, 400, 300}, .arena = &scratch};
+
+	/* The device never looks at the image: any pointer stands for one whose own size is not 10 by 10. */
+	static const int stand_in = 0;
+	wv_background_paint bg;
+	memset(&bg, 0, sizeof bg);
+	bg.image = (const wv_image*)(const void*)&stand_in;
+	bg.repeat = WV_BACKGROUND_REPEAT_REPEAT;
+	bg.border_box = (wv_pos){0, 0, 50, 40};
+	bg.clip_box = (wv_pos){0, 0, 30, 20};
+	bg.image_size = (wv_size){10, 10};
+	bg.position_x = 5;
+	bg.position_y = 5;
+	wv_renderer_draw_background(&r, &bg);
+	/* Columns at -5, 5, 15, 25 and rows at -5, 5, 15 cover the clip box, and nothing of the border box past it. */
+	DD_EXPECT_EQ_U64(t, 12, rec.image_count);
+	for (uint32_t i = 0; i < rec.image_count; i++)
+	{
+		DD_EXPECT_EQ_I64(t, 10, (int64_t)rec.images[i].width);
+		DD_EXPECT_EQ_I64(t, 10, (int64_t)rec.images[i].height);
+		DD_EXPECT(t, rec.images[i].x < 30 && rec.images[i].y < 20);
+		DD_EXPECT(t, rec.images[i].x + 10 > 0 && rec.images[i].y + 10 > 0);
+	}
+
+	wv_test_recorder_init(&rec);
+	r.dc = &rec.device;
+	const wv_pos visible = {0, 0, 12, 12};
+	r.visible = &visible;
+	wv_renderer_draw_background(&r, &bg);
+	DD_EXPECT_EQ_U64(t, 4, rec.image_count);
+
+	wv_test_recorder_init(&rec);
+	r.dc = &rec.device;
+	r.visible = NULL;
+	bg.repeat = WV_BACKGROUND_REPEAT_NO_REPEAT;
+	bg.image_size = (wv_size){7, 3};
+	wv_renderer_draw_background(&r, &bg);
+	if (DD_EXPECT_EQ_U64(t, 1, rec.image_count))
+	{
+		DD_EXPECT_EQ_I64(t, 5, (int64_t)rec.images[0].x);
+		DD_EXPECT_EQ_I64(t, 7, (int64_t)rec.images[0].width);
+		DD_EXPECT_EQ_I64(t, 3, (int64_t)rec.images[0].height);
+	}
+
+	wv_test_recorder_init(&rec);
+	r.dc = &rec.device;
+	bg.repeat = WV_BACKGROUND_REPEAT_REPEAT_X;
+	bg.image_size = (wv_size){1, 1};
+	bg.clip_box = (wv_pos){0, 0, 1000000, 1000000};
+	wv_renderer_draw_background(&r, &bg);
+	DD_EXPECT_EQ_U64(t, 32, rec.image_count);
+	dd_arena_free(&scratch);
+}
+
 static const dd_test_case layout_cases[] = {
+	{"extreme_z_index_keeps_order", paint_extreme_z_index_keeps_order},
+	{"ordered_list_saturates_at_int_max", paint_ordered_list_saturates_at_int_max},
+	{"huge_lengths_stay_finite", layout_huge_lengths_stay_finite},
+	{"huge_flex_shrink_stays_finite", layout_huge_flex_shrink_stays_finite},
+	{"deep_nesting_is_capped", layout_deep_nesting_is_capped},
+	{"background_tiles_at_requested_size_inside_clip", paint_background_tiles_at_requested_size_inside_clip},
 	{"repeated_render_is_stable", layout_repeated_render_is_stable},
 	{"wikipedia_main_page", layout_wikipedia_main_page},
 	{"wikipedia_web_browser", layout_wikipedia_web_browser},
@@ -2218,6 +2494,7 @@ static const dd_test_case layout_cases[] = {
 	{"calc_nests_and_resolves_em", style_calc_nests_and_resolves_em},
 	{"stylesheets_cascade_document_order", style_stylesheets_cascade_document_order},
 	{"import_ranks_before_importer", style_import_ranks_before_importer},
+	{"redirected_sheet_resolves_against_landed_url", style_redirected_sheet_resolves_against_landed_url},
 	{"resource_admission", style_resource_admission},
 	{"refused_stylesheet_copy_fails", style_refused_stylesheet_copy_fails},
 	{"url_reads_to_its_own_close", style_url_reads_to_its_own_close},

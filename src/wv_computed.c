@@ -483,7 +483,7 @@ static int font_weight_of(const wv_value* value, int parent)
 {
 	if (value->type == WV_VALUE_NUMBER)
 	{
-		return (int)value->number;
+		return wv_clamp(wv_px_d((double)value->number), 1, 1000);
 	}
 	/* Relative to the parent's weight, as CSS Fonts 4 tabulates them. */
 	if (value->type == WV_VALUE_KEYWORD && value->keyword == 0)
@@ -900,7 +900,7 @@ static void apply_property(eval_ctx* ctx, wv_prop id, const wv_value* v, const c
 	case WV_PROP_OVERFLOW: OWN_KEYWORD(overflow, wv_overflow, WV_OVERFLOW_VISIBLE); break;
 	case WV_PROP_BOX_SIZING: OWN_KEYWORD(box_sizing, wv_box_sizing, WV_BOX_SIZING_CONTENT_BOX); break;
 	case WV_PROP_VERTICAL_ALIGN: OWN_KEYWORD(vertical_align, wv_vertical_align, WV_VA_BASELINE); break;
-	case WV_PROP_Z_INDEX: OWN(z_index, kind == WV_VALUE_NUMBER ? (int)v->number : 0); break;
+	case WV_PROP_Z_INDEX: OWN(z_index, kind == WV_VALUE_NUMBER ? v->keyword : 0); break;
 	case WV_PROP_WIDTH: OWN_LENGTH(width); break;
 	case WV_PROP_HEIGHT: OWN_LENGTH(height); break;
 	case WV_PROP_MIN_WIDTH: OWN_LENGTH(min_width); break;
@@ -1067,8 +1067,12 @@ static void apply_property(eval_ctx* ctx, wv_prop id, const wv_value* v, const c
 		break;
 	case WV_PROP_ALIGN_ITEMS: OWN_KEYWORD(align_items, wv_flex_align_items, WV_FLEX_ALIGN_ITEMS_STRETCH); break;
 	case WV_PROP_ALIGN_SELF: OWN_KEYWORD(align_self, wv_flex_align_items, WV_FLEX_ALIGN_ITEMS_STRETCH); break;
-	case WV_PROP_FLEX_GROW: OWN(flex_grow, kind == WV_VALUE_NUMBER ? v->number : 0.0f); break;
-	case WV_PROP_FLEX_SHRINK: OWN(flex_shrink, kind == WV_VALUE_NUMBER ? v->number : 1.0f); break;
+	case WV_PROP_FLEX_GROW:
+		OWN(flex_grow, kind == WV_VALUE_NUMBER && v->number >= 0.0f && v->number <= FLT_MAX ? v->number : 0.0f);
+		break;
+	case WV_PROP_FLEX_SHRINK:
+		OWN(flex_shrink, kind == WV_VALUE_NUMBER && v->number >= 0.0f && v->number <= FLT_MAX ? v->number : 1.0f);
+		break;
 	case WV_PROP_FLEX_BASIS: OWN_LENGTH(flex_basis); break;
 	case WV_PROP_GAP:
 		if (inherit && parent)
@@ -1362,11 +1366,11 @@ void wv_el_compute_style(wv_element* el)
 		cs->line_height_normal = true;
 		break;
 	case WV_LINE_HEIGHT_NUMBER:
-		cs->line_height = (int)(inherited->line_height_value * (float)cs->font_size);
+		cs->line_height = wv_px_d((double)(inherited->line_height_value * (float)cs->font_size));
 		cs->line_height_normal = false;
 		break;
 	case WV_LINE_HEIGHT_PIXELS:
-		cs->line_height = (int)inherited->line_height_value;
+		cs->line_height = wv_px_d((double)inherited->line_height_value);
 		cs->line_height_normal = false;
 		break;
 	}

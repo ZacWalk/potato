@@ -92,6 +92,7 @@ void wv_list_clear(wv_display_list* l)
 
 void wv_list_replay(const wv_display_list* l, wv_renderer* r, int x, int y, const wv_pos* clip)
 {
+	r->visible = clip;
 	for (uint32_t i = 0; i < l->items.len; i++)
 	{
 		const wv_item* item = &l->items.p[i];
@@ -268,48 +269,48 @@ static void init_background_paint(const wv_box* b, wv_pos pos, wv_background_pai
 				switch ((wv_background_size)wv_length_predef(&bg->position.width))
 				{
 				case WV_BACKGROUND_SIZE_CONTAIN:
-					if ((int)((double)origin.width * img_ar_height) <= origin.height)
+					if (wv_px_d((double)origin.width * img_ar_height) <= origin.height)
 					{
 						img_new_sz.width = origin.width;
-						img_new_sz.height = (int)((double)origin.width * img_ar_height);
+						img_new_sz.height = wv_px_d((double)origin.width * img_ar_height);
 					}
 					else
 					{
 						img_new_sz.height = origin.height;
-						img_new_sz.width = (int)((double)origin.height * img_ar_width);
+						img_new_sz.width = wv_px_d((double)origin.height * img_ar_width);
 					}
 					break;
 				case WV_BACKGROUND_SIZE_COVER:
-					if ((int)((double)origin.width * img_ar_height) >= origin.height)
+					if (wv_px_d((double)origin.width * img_ar_height) >= origin.height)
 					{
 						img_new_sz.width = origin.width;
-						img_new_sz.height = (int)((double)origin.width * img_ar_height);
+						img_new_sz.height = wv_px_d((double)origin.width * img_ar_height);
 					}
 					else
 					{
 						img_new_sz.height = origin.height;
-						img_new_sz.width = (int)((double)origin.height * img_ar_width);
+						img_new_sz.width = wv_px_d((double)origin.height * img_ar_width);
 					}
 					break;
 				case WV_BACKGROUND_SIZE_AUTO:
 					if (!wv_length_is_predefined(&bg->position.height))
 					{
-						img_new_sz.height = wv_length_calc_percent(&bg->position.height, origin.height);
-						img_new_sz.width = (int)((double)img_new_sz.height * img_ar_width);
+						img_new_sz.height = wv_length_size(&bg->position.height, origin.height);
+						img_new_sz.width = wv_px_d((double)img_new_sz.height * img_ar_width);
 					}
 					break;
 				}
 			}
 			else
 			{
-				img_new_sz.width = wv_length_calc_percent(&bg->position.width, origin.width);
+				img_new_sz.width = wv_length_size(&bg->position.width, origin.width);
 				if (wv_length_is_predefined(&bg->position.height))
 				{
-					img_new_sz.height = (int)((double)img_new_sz.width * img_ar_height);
+					img_new_sz.height = wv_px_d((double)img_new_sz.width * img_ar_height);
 				}
 				else
 				{
-					img_new_sz.height = wv_length_calc_percent(&bg->position.height, origin.height);
+					img_new_sz.height = wv_length_size(&bg->position.height, origin.height);
 				}
 			}
 

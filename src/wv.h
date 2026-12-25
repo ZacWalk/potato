@@ -227,8 +227,11 @@ typedef struct wv_box wv_box;
 wv_document* wv_document_create(const wv_view* view, dd_string url, dd_string bytes, dd_string content_type);
 void wv_document_destroy(wv_document* doc);
 
-/* Answers an accepted resource request: `text` for a stylesheet, `image` for an image, which the document then holds. */
-void wv_document_resource_arrived(wv_document* doc, uint32_t request, bool ok, dd_string text, wv_image* image);
+/* Answers an accepted resource request: `text` for a stylesheet, `image` for an image, which the document then holds.
+   `url` is where the answer came from once any redirects were followed, borrowed for the call; a stylesheet's relative
+   URLs resolve against it. Empty means the URL asked for. */
+void wv_document_resource_arrived(wv_document* doc, uint32_t request, bool ok, dd_string url, dd_string text,
+                                  wv_image* image);
 
 /* The viewport: its size decides the media queries and the viewport units. */
 void wv_document_set_client(wv_document* doc, wv_pos client);

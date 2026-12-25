@@ -98,19 +98,34 @@ static int min_content_width(const wv_box* root)
 	return content_width + wv_box_cm_left(root) + wv_box_cm_right(root);
 }
 
+/* amount * factor / total, the share of a line's free space or deficit that factor takes. In float, as it always
+   was, while that stays finite; in double when a huge flex factor overflows it, where infinity over infinity would
+   be NaN. */
+static int flex_share(int amount, float factor, float total, double factor_d, double total_d)
+{
+	const float f = (float)amount * factor / total;
+	if (isfinite(total) && isfinite(f))
+	{
+		return wv_px_d((double)f);
+	}
+	return wv_px_d((double)amount * factor_d / total_d);
+}
+
 static void shrink_line(flex_item* items, const flex_line* line, int deficit)
 {
 	while (deficit > 0)
 	{
 		float total_shrink = 0;
+		double total_shrink_d = 0.0;
 		for (int i = line->start; i < line->end; i++)
 		{
 			if (items[i].final_main > items[i].min_main)
 			{
 				total_shrink += items[i].shrink * (float)items[i].base_size;
+				total_shrink_d += (double)items[i].shrink * (double)items[i].base_size;
 			}
 		}
-		if (total_shrink <= 0)
+		if (!(total_shrink_d > 0.0))
 		{
 			break;
 		}
@@ -122,7 +137,9 @@ static void shrink_line(flex_item* items, const flex_line* line, int deficit)
 				continue;
 			}
 			const float scaled_shrink = items[i].shrink * (float)items[i].base_size;
-			const int share = wv_max(1, (int)((float)deficit * scaled_shrink / total_shrink));
+			const double scaled_shrink_d = (double)items[i].shrink * (double)items[i].base_size;
+			const int share = wv_max(1,
+			                         flex_share(deficit, scaled_shrink, total_shrink, scaled_shrink_d, total_shrink_d));
 			const int shrink_amount = wv_min(share, items[i].final_main - items[i].min_main);
 			items[i].final_main -= shrink_amount;
 			removed += shrink_amount;
@@ -207,7 +224,7 @@ int wv_box_layout_flex(wv_box* b, int x, int y, int max_width)
 
 	if (!wv_length_is_predefined(&cs->max_width))
 	{
-		int mw = wv_length_calc_percent(&cs->max_width, parent_width);
+		int mw = wv_length_size(&cs->max_width, parent_width);
 		if (cs->box_sizing == WV_BOX_SIZING_BORDER_BOX)
 		{
 			mw -= edges_x;
@@ -299,9 +316,9 @@ int wv_box_layout_flex(wv_box* b, int x, int y, int max_width)
 		int total = 0;
 		for (int i = 0; i < count; i++)
 		{
-			total += items.p[i].base_size;
+			total = wv_add_sat(total, items.p[i].base_size);
 		}
-		total += gap * wv_max(0, count - 1);
+		total = wv_add_sat(total, wv_px_d((double)gap * (double)wv_max(0, count - 1)));
 		if (!add_line(scratch, &lines, 0, count, total))
 		{
 			incomplete = true;
@@ -314,7 +331,7 @@ int wv_box_layout_flex(wv_box* b, int x, int y, int max_width)
 		for (int i = 0; i < count; i++)
 		{
 			const int g = i > line_start ? gap : 0;
-			if (current_main + g + items.p[i].base_size > container_main && i > line_start)
+			if (wv_add_sat(wv_add_sat(current_main, g), items.p[i].base_size) > container_main && i > line_start)
 			{
 				if (!add_line(scratch, &lines, line_start, i, current_main))
 				{
@@ -325,7 +342,7 @@ int wv_box_layout_flex(wv_box* b, int x, int y, int max_width)
 			}
 			else
 			{
-				current_main += g + items.p[i].base_size;
+				current_main = wv_add_sat(wv_add_sat(current_main, g), items.p[i].base_size);
 			}
 		}
 		if (!add_line(scratch, &lines, line_start, count, current_main))
@@ -346,16 +363,19 @@ int wv_box_layout_flex(wv_box* b, int x, int y, int max_width)
 		if (free_space > 0)
 		{
 			float total_grow = 0;
+			double total_grow_d = 0.0;
 			for (int i = line->start; i < line->end; i++)
 			{
 				total_grow += items.p[i].grow;
+				total_grow_d += (double)items.p[i].grow;
 			}
-			if (total_grow > 0)
+			if (total_grow_d > 0.0)
 			{
 				for (int i = line->start; i < line->end; i++)
 				{
-					items.p[i].final_main = items.p[i].base_size +
-					                        (int)((float)free_space * items.p[i].grow / total_grow);
+					items.p[i].final_main = wv_add_sat(items.p[i].base_size,
+					                                   flex_share(free_space, items.p[i].grow, total_grow,
+					                                              (double)items.p[i].grow, total_grow_d));
 				}
 			}
 		}
@@ -506,7 +526,7 @@ int wv_box_layout_flex(wv_box* b, int x, int y, int max_width)
 	/* min-height, max-height and height. */
 	if (!wv_length_is_predefined(&cs->min_height))
 	{
-		const int min_h = wv_length_calc_percent(&cs->min_height, 0);
+		const int min_h = wv_length_size(&cs->min_height, 0);
 		if (b->pos.height < min_h)
 		{
 			b->pos.height = min_h;
@@ -514,7 +534,7 @@ int wv_box_layout_flex(wv_box* b, int x, int y, int max_width)
 	}
 	if (!wv_length_is_predefined(&cs->max_height))
 	{
-		const int max_h = wv_length_calc_percent(&cs->max_height, 0);
+		const int max_h = wv_length_size(&cs->max_height, 0);
 		if (b->pos.height > max_h)
 		{
 			b->pos.height = max_h;
@@ -522,7 +542,7 @@ int wv_box_layout_flex(wv_box* b, int x, int y, int max_width)
 	}
 	if (!wv_length_is_predefined(&cs->height))
 	{
-		b->pos.height = wv_length_calc_percent(&cs->height, 0);
+		b->pos.height = wv_length_size(&cs->height, 0);
 	}
 
 	wv_box_calc_outlines(b, parent_width);

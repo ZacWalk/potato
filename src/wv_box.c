@@ -58,10 +58,10 @@ static void init_edges(wv_box* b)
 	b->padding.right = wv_length_calc_percent(&cs->padding.right, 0);
 	b->padding.top = wv_length_calc_percent(&cs->padding.top, 0);
 	b->padding.bottom = wv_length_calc_percent(&cs->padding.bottom, 0);
-	b->borders.left = wv_length_calc_percent(&cs->borders.left.width, 0);
-	b->borders.right = wv_length_calc_percent(&cs->borders.right.width, 0);
-	b->borders.top = wv_length_calc_percent(&cs->borders.top.width, 0);
-	b->borders.bottom = wv_length_calc_percent(&cs->borders.bottom.width, 0);
+	b->borders.left = wv_length_size(&cs->borders.left.width, 0);
+	b->borders.right = wv_length_size(&cs->borders.right.width, 0);
+	b->borders.top = wv_length_size(&cs->borders.top.width, 0);
+	b->borders.bottom = wv_length_size(&cs->borders.bottom.width, 0);
 }
 
 static wv_box* make_anonymous(wv_box* b, wv_style_display display, wv_element_type type)
@@ -325,8 +325,10 @@ static void add_child_boxes(wv_box* b, wv_element* el, bool* after_space)
 	wv_document* doc = b->doc;
 	/* The style of el's runs of text, looked up for the first. */
 	const wv_computed* text_style = NULL;
-	/* The number of the last list item, counted as wv_el_list_item_ordinal counts them one by one. */
+	/* The number of the last list item, counted as wv_el_list_item_ordinal counts them one by one, and the number the
+	   next takes, held at the ends of int rather than overflowing past them. */
 	int ordinal = 0;
+	int next = 0;
 	int step = 0;
 	for (uint32_t i = 0; i < el->children.len; i++)
 	{
@@ -341,27 +343,27 @@ static void add_child_boxes(wv_box* b, wv_element* el, bool* after_space)
 				const char* start = wv_el_get_attr(el, "start", NULL);
 				if (!wv_empty_s(start))
 				{
-					ordinal = wv_stoi(start, 1);
+					next = wv_stoi(start, 1);
 				}
 				else if (reversed)
 				{
-					ordinal = 0;
+					next = 0;
 					for (uint32_t j = 0; j < el->children.len; j++)
 					{
 						if (wv_el_display(el->children.p[j]) == WV_DISPLAY_LIST_ITEM)
 						{
-							++ordinal;
+							++next;
 						}
 					}
 				}
 				else
 				{
-					ordinal = 1;
+					next = 1;
 				}
-				ordinal -= step;
 			}
 			const char* value = wv_el_get_attr(child, "value", NULL);
-			ordinal = wv_empty_s(value) ? ordinal + step : wv_stoi(value, ordinal + step);
+			ordinal = wv_empty_s(value) ? next : wv_stoi(value, next);
+			next = wv_add_sat(ordinal, step);
 		}
 
 		/* Spaces that collapse into the one before them generate no box. */

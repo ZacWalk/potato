@@ -197,7 +197,7 @@ static int layout_block(wv_box* b, int x, int y, int max_width, bool second_pass
 	/* max-width */
 	if (!wv_length_is_predefined(&cs->max_width))
 	{
-		int mw = wv_length_calc_percent(&cs->max_width, parent_width);
+		int mw = wv_length_size(&cs->max_width, parent_width);
 		if (cs->box_sizing == WV_BOX_SIZING_BORDER_BOX)
 		{
 			mw -= edges_x(b);
@@ -299,7 +299,7 @@ static int layout_block(wv_box* b, int x, int y, int max_width, bool second_pass
 	{
 		if (b->parent && wv_box_get_predefined_height(b->parent, &block_height))
 		{
-			min_height = wv_length_calc_percent(&cs->min_height, block_height);
+			min_height = wv_length_size(&cs->min_height, block_height);
 		}
 	}
 	else
@@ -336,11 +336,11 @@ static int layout_block(wv_box* b, int x, int y, int max_width, bool second_pass
 	/* max-height */
 	if (!wv_length_is_predefined(&cs->max_height))
 	{
-		int max_height = wv_length_calc_percent(&cs->max_height, 0);
+		int max_height = wv_length_size(&cs->max_height, 0);
 		if (cs->max_height.units == WV_CSS_UNITS_PERCENTAGE && b->parent &&
 		    wv_box_get_predefined_height(b->parent, &block_height))
 		{
-			max_height = wv_length_calc_percent(&cs->max_height, block_height);
+			max_height = wv_length_size(&cs->max_height, block_height);
 		}
 		if (max_height != 0 && cs->box_sizing == WV_BOX_SIZING_BORDER_BOX)
 		{
@@ -356,7 +356,7 @@ static int layout_block(wv_box* b, int x, int y, int max_width, bool second_pass
 		}
 	}
 
-	int min_width = wv_length_calc_percent(&cs->min_width, parent_width);
+	int min_width = wv_length_size(&cs->min_width, parent_width);
 	if (min_width != 0 && cs->box_sizing == WV_BOX_SIZING_BORDER_BOX)
 	{
 		min_width -= edges_x(b);
@@ -448,7 +448,7 @@ static int layout_image(wv_box* b, int x, int y, int max_width)
 
 		if (!wv_length_is_predefined(&cs->max_width))
 		{
-			const int width_limit = wv_length_calc_percent(&cs->max_width, parent_width);
+			const int width_limit = wv_length_size(&cs->max_width, parent_width);
 			if (b->pos.width > width_limit)
 			{
 				b->pos.width = width_limit;
@@ -458,7 +458,7 @@ static int layout_image(wv_box* b, int x, int y, int max_width)
 
 		if (!wv_length_is_predefined(&cs->max_height))
 		{
-			const int max_height = wv_length_calc_percent(&cs->max_height, 0);
+			const int max_height = wv_length_size(&cs->max_height, 0);
 			if (b->pos.height > max_height)
 			{
 				b->pos.height = max_height;
@@ -472,7 +472,7 @@ static int layout_image(wv_box* b, int x, int y, int max_width)
 
 		if (!wv_length_is_predefined(&cs->max_height))
 		{
-			const int max_height = wv_length_calc_percent(&cs->max_height, 0);
+			const int max_height = wv_length_size(&cs->max_height, 0);
 			if (b->pos.height > max_height)
 			{
 				b->pos.height = max_height;
@@ -482,11 +482,11 @@ static int layout_image(wv_box* b, int x, int y, int max_width)
 	}
 	else if (auto_height && !auto_width)
 	{
-		b->pos.width = wv_length_calc_percent(&cs->width, parent_width);
+		b->pos.width = wv_length_size(&cs->width, parent_width);
 
 		if (!wv_length_is_predefined(&cs->max_width))
 		{
-			const int width_limit = wv_length_calc_percent(&cs->max_width, parent_width);
+			const int width_limit = wv_length_size(&cs->max_width, parent_width);
 			if (b->pos.width > width_limit)
 			{
 				b->pos.width = width_limit;
@@ -496,12 +496,12 @@ static int layout_image(wv_box* b, int x, int y, int max_width)
 	}
 	else
 	{
-		b->pos.width = wv_length_calc_percent(&cs->width, parent_width);
+		b->pos.width = wv_length_size(&cs->width, parent_width);
 		b->pos.height = (int)wv_length_val(&cs->height);
 
 		if (!wv_length_is_predefined(&cs->max_height))
 		{
-			const int max_height = wv_length_calc_percent(&cs->max_height, 0);
+			const int max_height = wv_length_size(&cs->max_height, 0);
 			if (b->pos.height > max_height)
 			{
 				b->pos.height = max_height;
@@ -509,7 +509,7 @@ static int layout_image(wv_box* b, int x, int y, int max_width)
 		}
 		if (!wv_length_is_predefined(&cs->max_width))
 		{
-			const int width_limit = wv_length_calc_percent(&cs->max_width, parent_width);
+			const int width_limit = wv_length_size(&cs->max_width, parent_width);
 			if (b->pos.width > width_limit)
 			{
 				b->pos.width = width_limit;
@@ -542,7 +542,7 @@ static int layout_svg(wv_box* b, int x, int y, int max_width)
 
 	if (!wv_length_is_predefined(&cs->max_width))
 	{
-		const int mw = wv_length_calc_percent(&cs->max_width, parent_width);
+		const int mw = wv_length_size(&cs->max_width, parent_width);
 		if (b->pos.width > mw)
 		{
 			b->pos.width = mw;
@@ -550,7 +550,7 @@ static int layout_svg(wv_box* b, int x, int y, int max_width)
 	}
 	if (!wv_length_is_predefined(&cs->max_height))
 	{
-		const int mh = wv_length_calc_percent(&cs->max_height, 0);
+		const int mh = wv_length_size(&cs->max_height, 0);
 		if (b->pos.height > mh)
 		{
 			b->pos.height = mh;
@@ -622,11 +622,11 @@ int wv_box_calc_width(const wv_box* b, int def_val)
 	{
 		if (!b->parent)
 		{
-			return wv_length_calc_percent(&w, b->doc->client_pos.width);
+			return wv_length_size(&w, b->doc->client_pos.width);
 		}
-		return wv_length_calc_percent(&w, wv_box_calc_width(b->parent, def_val));
+		return wv_length_size(&w, wv_box_calc_width(b->parent, def_val));
 	}
-	return wv_doc_cvt_units(b->doc, &w, b->css->font_size, 0);
+	return wv_max(0, wv_doc_cvt_units(b->doc, &w, b->css->font_size, 0));
 }
 
 static bool clears(wv_element_float side, wv_element_clear clear)
@@ -1031,8 +1031,8 @@ void wv_box_calc_outlines(wv_box* b, int parent_width)
 	b->padding.left = wv_length_calc_percent(&cs->padding.left, parent_width);
 	b->padding.right = wv_length_calc_percent(&cs->padding.right, parent_width);
 
-	b->borders.left = wv_length_calc_percent(&cs->borders.left.width, parent_width);
-	b->borders.right = wv_length_calc_percent(&cs->borders.right.width, parent_width);
+	b->borders.left = wv_length_size(&cs->borders.left.width, parent_width);
+	b->borders.right = wv_length_size(&cs->borders.right.width, parent_width);
 
 	b->margins.left = wv_length_calc_percent(&cs->margins.left, parent_width);
 	b->margins.right = wv_length_calc_percent(&cs->margins.right, parent_width);

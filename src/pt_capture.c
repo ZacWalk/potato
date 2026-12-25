@@ -330,6 +330,12 @@ int pt_run_capture(const pt_capture_options* options)
 		const dd_view_u8 body = web_response_body(resp);
 		bytes = dd_string_make(body.p, body.len);
 		content_type = web_response_content_type(resp);
+		/* Plain text is shown as text, as the window shows it, never parsed as markup. */
+		if (pt_is_plain_text(content_type))
+		{
+			bytes = pt_plain_text_page(bytes, content_type, &arena);
+			content_type = dd_string_cstr("text/html; charset=utf-8");
+		}
 	}
 	else
 	{
@@ -345,6 +351,11 @@ int pt_run_capture(const pt_capture_options* options)
 		}
 		/* The file is the base, as when the window opens it, so its relative stylesheets and images load. */
 		url = full;
+		if (pt_is_text_file_path(full))
+		{
+			bytes = pt_plain_text_page(bytes, dd_string_make(NULL, 0), &arena);
+			content_type = dd_string_cstr("text/html; charset=utf-8");
+		}
 	}
 
 	pt_capture_view cv;

@@ -344,7 +344,7 @@ static int calc_table_width(wv_table_grid* g, dd_arena* scratch, int block_width
 		wv_table_column* c = &g->columns.p[col];
 		if (!wv_length_is_predefined(&c->css_width))
 		{
-			c->width = wv_max(wv_length_calc_percent(&c->css_width, block_width), c->min_width);
+			c->width = wv_max(wv_length_size(&c->css_width, block_width), c->min_width);
 		}
 		else
 		{
@@ -546,7 +546,7 @@ int wv_box_layout_table(wv_box* b, int x, int y, int max_width)
 	/* max-width */
 	if (!wv_length_is_predefined(&cs->max_width))
 	{
-		int mw = wv_length_calc_percent(&cs->max_width, parent_width);
+		int mw = wv_length_size(&cs->max_width, parent_width);
 		mw -= wv_box_cm_left(b) + wv_box_cm_right(b);
 		if (max_width > mw)
 		{
@@ -617,7 +617,7 @@ int wv_box_layout_table(wv_box* b, int x, int y, int max_width)
 				const wv_length* css_width = &g->columns.p[col].css_width;
 				if (!wv_length_is_predefined(css_width) && css_width->units != WV_CSS_UNITS_PERCENTAGE)
 				{
-					const int css_w = wv_length_calc_percent(css_width, block_width);
+					const int css_w = wv_length_size(css_width, block_width);
 					const int el_w = wv_box_render(cell->el, 0, 0, css_w, false);
 					cell->min_width = cell->max_width = wv_max(css_w, el_w);
 					cell->el->pos.width = cell->min_width - wv_box_cm_left(cell->el) - wv_box_cm_right(cell->el);

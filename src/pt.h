@@ -364,6 +364,10 @@ void pt_split_fragment(dd_string url, dd_string* out_doc, dd_string* out_fragmen
 dd_string pt_redirected_url(dd_string asked, dd_string landed, dd_arena* out);
 dd_string pt_resolve_url(dd_string base, dd_string rel, dd_arena* out);
 dd_string pt_absolute_file_path(dd_string value, dd_arena* out);
+bool pt_is_text_file_path(dd_string path);
+/* Whether opening value, a file URL or path, would reach another machine: file://host/ or, on Windows, a UNC or
+   device path. Without the network tier such a path is not opened. */
+bool pt_is_remote_file_path(dd_string value);
 dd_string pt_typed_url(dd_string text, dd_arena* out);
 dd_string pt_html_escape(dd_string text, dd_arena* out);
 dd_string pt_plain_text_page(dd_string bytes, dd_string content_type, dd_arena* out);

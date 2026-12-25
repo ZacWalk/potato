@@ -10,6 +10,7 @@
 #include "libdesktop/sys/thread.h"
 
 #include <ctype.h>
+#include <float.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -257,7 +258,7 @@ typedef enum pt_job_state
 
 /* One resource a document asked for. Only the UI thread takes a slot, starts it, answers it and retires it; it alone
    writes doc, request, kind and mode, and they stay put while the slot is taken. The session's callbacks touch only a
-   fetching job: its state, ok, http_status and a reference to its scratch file. The decode strand touches only a
+   fetching job: its state, ok, http_status, landed and a reference to its scratch file. The decode strand touches only a
    decoding job: it moves out the url of a local file or a data: URL and the reference to a response's scratch file,
    and gives back state, ok, decoded, text and image. A ticket names a job - its slot and the generation the slot was
    taken with - so a callback, decode or post that outlives its job, answered or cancelled with its document, finds
@@ -276,6 +277,8 @@ typedef struct pt_res_job
 	pt_res_mode mode;
 	char* url; /* The job's copy: a local path, a data: URL or the URL fetched. */
 	size_t url_len;
+	char* landed; /* Owned: where a fetch's redirects led, or NULL. */
+	size_t landed_len;
 	bool decoded; /* The decode strand answered it: text and image are what it made. */
 	char* text;   /* Owned, text_len + 1 bytes: a decoded stylesheet. */
 	size_t text_len;
@@ -968,7 +971,17 @@ static double svg_number(dd_string value)
 	buf[len] = 0;
 	char* end = NULL;
 	const double r = strtod(buf, &end);
-	return end != buf && r > 0.0 ? r : 0.0;
+	return end != buf && r > 0.0 && r <= DBL_MAX ? r : 0.0;
+}
+
+/* A placeholder's side in pixels: 1 to 2048, whatever the number was. */
+static int32_t svg_side(double v)
+{
+	if (!(v >= 1.0))
+	{
+		return 1;
+	}
+	return v >= 2048.0 ? 2048 : (int32_t)(v + 0.5);
 }
 
 static wv_image* make_svg_placeholder(dd_string text)
@@ -1015,13 +1028,15 @@ static wv_image* make_svg_placeholder(dd_string text)
 			{
 				break;
 			}
+			/* Only a finite, positive extent counts; anything else is no viewBox size. */
+			const double extent = v > 0.0 && v <= DBL_MAX ? v : 0.0;
 			if (part == 2)
 			{
-				view_w = v;
+				view_w = extent;
 			}
 			if (part == 3)
 			{
-				view_h = v;
+				view_h = extent;
 			}
 			cur = num_end;
 		}
@@ -1051,10 +1066,8 @@ static wv_image* make_svg_placeholder(dd_string text)
 		height = 150.0;
 	}
 
-	int32_t bw = (int32_t)(width + 0.5);
-	int32_t bh = (int32_t)(height + 0.5);
-	bw = bw < 1 ? 1 : (bw > 2048 ? 2048 : bw);
-	bh = bh < 1 ? 1 : (bh > 2048 ? 2048 : bh);
+	const int32_t bw = svg_side(width);
+	const int32_t bh = svg_side(height);
 
 	size_t stride = 0;
 	size_t bytes = 0;
@@ -1446,6 +1459,10 @@ static void drop_job(const pt_res_job* job)
 	{
 		dd_free(g_host.alloc, job->url, job->url_len + 1);
 	}
+	if (job->landed != NULL)
+	{
+		dd_free(g_host.alloc, job->landed, job->landed_len + 1);
+	}
 	if (job->text != NULL)
 	{
 		dd_free(g_host.alloc, job->text, job->text_len + 1);
@@ -1623,6 +1640,25 @@ static void begin_decode(uint64_t ticket)
 /* Each runs on a session thread with the job's ticket as its context, and touches the job only while it is fetching.
    The last hands a whole response to the decode strand. */
 
+/* Where the response came from, once, before its headers. */
+static void http_res_url(void* ctx, dd_string url)
+{
+	char* landed = dup_cstr_alloc(url);
+	sys_mutex_lock_exclusive(&g_host.jobs_lock);
+	pt_res_job* j = job_of((uint64_t)(uintptr_t)ctx);
+	if (landed != NULL && j != NULL && j->state == PT_JOB_FETCHING && j->landed == NULL)
+	{
+		j->landed = landed;
+		j->landed_len = url.len;
+		landed = NULL;
+	}
+	sys_mutex_unlock_exclusive(&g_host.jobs_lock);
+	if (landed != NULL)
+	{
+		dd_free(g_host.alloc, landed, url.len + 1);
+	}
+}
+
 static void http_res_headers(void* ctx, int32_t status, dd_string content_type, uint64_t content_length,
                              dd_string content_range)
 {
@@ -1746,6 +1782,7 @@ static bool start_http(uint64_t ticket)
 	web_async_callbacks cb;
 	memset(&cb, 0, sizeof cb);
 	cb.ctx = (void*)(uintptr_t)ticket;
+	cb.url = http_res_url;
 	cb.headers = http_res_headers;
 	cb.data = http_res_data;
 	cb.complete = http_res_complete;
@@ -1824,7 +1861,13 @@ static void answer_job(const pt_res_job* job)
 	{
 		dd_free(g_host.alloc, job->url, job->url_len + 1);
 	}
-	wv_document_resource_arrived(job->doc, job->request, ok, text, image);
+	wv_document_resource_arrived(job->doc, job->request, ok,
+	                             dd_string_make((const uint8_t*)job->landed, job->landed != NULL ? job->landed_len : 0),
+	                             text, image);
+	if (job->landed != NULL)
+	{
+		dd_free(g_host.alloc, job->landed, job->landed_len + 1);
+	}
 	if (job->text != NULL)
 	{
 		dd_free(g_host.alloc, job->text, job->text_len + 1);
@@ -1984,8 +2027,12 @@ static bool host_load_resource(void* ctx, wv_document* doc, uint32_t request, wv
 	dd_string source = url;
 	if (local.len != 0)
 	{
-		mode = PT_RES_LOCAL;
-		source = local;
+		/* A path naming another machine is network access, which a session without the network never makes. */
+		if (g_host.network_open || !pt_is_remote_file_path(local))
+		{
+			mode = PT_RES_LOCAL;
+			source = local;
+		}
 	}
 	else if (url.len >= 5 && pt_find_ignoring_case(dd_string_make(url.p, 5), dd_string_cstr("data:")) == 0)
 	{

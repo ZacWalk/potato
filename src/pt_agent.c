@@ -133,6 +133,14 @@ static void tool_navigate(void* ctx, ui_agent_call* call)
 	}
 	const bool is_res = target.len >= 6 &&
 	                    pt_find_ignoring_case(dd_string_make(target.p, 6), (dd_string)DD_STR("res://")) == 0;
+	if (!pt_is_web_url(target) && !is_res && pt_is_remote_file_path(target) && !network_allowed(a))
+	{
+		dd_arena_restore(&a->scratch, mark);
+		ui_agent_result_fail(res,
+		                     (dd_string)DD_STR("Opening a file on another machine (a UNC path or file://host/) needs "
+		                                       "-mcp-allow:network."));
+		return;
+	}
 	if (!pt_is_web_url(target) && !is_res)
 	{
 		dd_string doc_part;
@@ -203,10 +211,11 @@ static void tool_click_link(void* ctx, ui_agent_call* call)
 		{
 			resolved = href;
 		}
-		if (pt_is_web_url(resolved) && !network_allowed(a))
+		if ((pt_is_web_url(resolved) || pt_is_remote_file_path(resolved)) && !network_allowed(a))
 		{
 			dd_arena_restore(&a->scratch, mark);
-			ui_agent_result_fail(res, (dd_string)DD_STR("Following a web link needs -mcp-allow:network."));
+			ui_agent_result_fail(res, (dd_string)DD_STR("Following a web link, or a link to a file on another "
+			                                            "machine, needs -mcp-allow:network."));
 			return;
 		}
 		pt_navigate(resolved, false);

@@ -1070,6 +1070,28 @@ static void test_data_image_offline(dd_test* t)
 	DD_EXPECT(t, r2.ok && r2.image != NULL && r2.dimensions.width == 40 && r2.dimensions.height == 20);
 	pt_release_image(r2.image);
 
+	/* Sizes no int holds, infinite or derived through a degenerate viewBox, are clamped, never cast first. */
+	static const char* const huge_svgs[] = {
+		"data:image/svg+xml,%3Csvg width='1e300' height='5e9'/%3E",
+		"data:image/svg+xml,%3Csvg width='1e999' height='1e999'/%3E",
+		"data:image/svg+xml,%3Csvg height='1e300' viewBox='0 0 1e300 1e-300'/%3E",
+		"data:image/svg+xml,%3Csvg viewBox='0 0 1e999 1e999'/%3E",
+	};
+	for (size_t i = 0; i < sizeof huge_svgs / sizeof huge_svgs[0]; ++i)
+	{
+		const pt_data_result r = pt_read_data_url(WV_RESOURCE_IMAGE, dd_string_cstr(huge_svgs[i]), &arena);
+		DD_EXPECT(t, r.ok && r.image != NULL);
+		DD_EXPECT(t, r.dimensions.width >= 1 && r.dimensions.width <= 2048);
+		DD_EXPECT(t, r.dimensions.height >= 1 && r.dimensions.height <= 2048);
+		pt_release_image(r.image);
+	}
+	const pt_data_result r_big = pt_read_data_url(WV_RESOURCE_IMAGE,
+	                                              (dd_string)DD_STR(
+													  "data:image/svg+xml,%3Csvg width='1e300' height='5e9'/%3E"),
+	                                              &arena);
+	DD_EXPECT(t, r_big.ok && r_big.dimensions.width == 2048 && r_big.dimensions.height == 2048);
+	pt_release_image(r_big.image);
+
 	const pt_data_result r3 = pt_read_data_url(WV_RESOURCE_IMAGE, (dd_string)DD_STR("data:image/png;base64,a"), &arena);
 	DD_EXPECT(t, !r3.ok);
 	pt_release_image(r3.image);
@@ -1113,12 +1135,35 @@ static void test_text_measurement_counts_spaces(dd_test* t)
 	pt_app_fini();
 }
 
+static void test_remote_file_paths(dd_test* t)
+{
+	DD_EXPECT(t, pt_is_remote_file_path((dd_string)DD_STR("file://server/share/a.html")));
+	DD_EXPECT(t, !pt_is_remote_file_path((dd_string)DD_STR("file://localhost/tmp/a.html")));
+	DD_EXPECT(t, !pt_is_remote_file_path((dd_string)DD_STR("file:///tmp/a.html")));
+	DD_EXPECT(t, !pt_is_remote_file_path((dd_string)DD_STR("a.html")));
+	const bool windows = pt_windows_path_semantics();
+	DD_EXPECT(t, pt_is_remote_file_path((dd_string)DD_STR("\\\\server\\share\\a.html")) == windows);
+	DD_EXPECT(t, pt_is_remote_file_path((dd_string)DD_STR("//server/share/a.html")) == windows);
+	DD_EXPECT(t, pt_is_remote_file_path((dd_string)DD_STR("\\\\?\\UNC\\server\\share\\a.html")) == windows);
+	DD_EXPECT(t, pt_is_remote_file_path((dd_string)DD_STR("\\??\\UNC\\server\\share\\a.html")) == windows);
+	DD_EXPECT(t, pt_is_remote_file_path((dd_string)DD_STR("file:////server/share/a.html")) == windows);
+	DD_EXPECT(t, pt_is_remote_file_path((dd_string)DD_STR("file:///%5C%5Cserver/share/a.html")) == windows);
+	DD_EXPECT(t, !pt_is_remote_file_path((dd_string)DD_STR("C:\\pages\\a.html")));
+	DD_EXPECT(t, !pt_is_remote_file_path((dd_string)DD_STR("\\\\?\\C:\\pages\\a.html")));
+	DD_EXPECT(t, !pt_is_remote_file_path((dd_string)DD_STR("file:///C:/pages/a.html")));
+}
+
 static void test_plain_text_not_parsed(dd_test* t)
 {
 	DD_EXPECT(t, pt_is_plain_text((dd_string)DD_STR("text/plain; charset=utf-8")));
 	DD_EXPECT(t, pt_is_plain_text((dd_string)DD_STR(" Text/Plain ")));
 	DD_EXPECT(t, !pt_is_plain_text((dd_string)DD_STR("text/html")));
 	DD_EXPECT(t, !pt_is_plain_text((dd_string)DD_STR("")));
+	DD_EXPECT(t, pt_is_plain_text((dd_string)DD_STR("text/plain\t;charset=utf-8")));
+	DD_EXPECT(t, pt_is_plain_text((dd_string)DD_STR("\ttext/plain")));
+	DD_EXPECT(t, pt_is_plain_text((dd_string)DD_STR("\r\n text/plain\t")));
+	DD_EXPECT(t, pt_is_text_file_path((dd_string)DD_STR("notes.TXT")));
+	DD_EXPECT(t, !pt_is_text_file_path((dd_string)DD_STR("notes.html")));
 
 	pt_app_init(t->alloc);
 	dd_arena arena;
@@ -2082,6 +2127,7 @@ static const dd_test_case pt_shell_cases[] = {
 	{"cmdline_paths_preserve_backslashes", test_cmdline_paths_preserve_backslashes},
 	{"text_measurement_counts_spaces", test_text_measurement_counts_spaces},
 	{"plain_text_not_parsed", test_plain_text_not_parsed},
+	{"remote_file_paths", test_remote_file_paths},
 	{"scratch_file_refcount", test_scratch_file_refcount},
 	{"scratch_file_discard", test_scratch_file_discard},
 	{"stopped_navigation_drops_its_queued_outcome", test_stopped_navigation_drops_its_queued_outcome},
